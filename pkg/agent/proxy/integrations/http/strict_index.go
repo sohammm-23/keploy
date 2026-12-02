@@ -343,10 +343,6 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 			return nil, false, err
 		}
 	}
-	var deferredHit *varHit
-	var deferredHits []*varHit
-	var deferredCommit func()
-	var deferredAnswered *answeredSequence
 	if len(withVars) > 0 {
 		// A recording that fits the call but whose variables do not hold
 		// (the pass's problem) leaves the call to the strict pass alone, as
@@ -356,30 +352,22 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 			return nil, false, err
 		}
 		if len(hits) > 0 {
-			hits = preferBoundHits(hits)
 			hit, commitCursor, answered := h.pickHit(hits, own, db, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
 			if answered != nil {
-				if !allNewBindOnly(hits) {
-					return nil, false, nil
-				}
-				deferredHits, deferredAnswered = hits, answered
-			} else if hit.newBindOnly() {
-				// Defer new-bind-only wildcards until exact candidates are checked.
-				deferredHit, deferredHits, deferredCommit = hit, hits, commitCursor
-			} else {
-				// The indexed look read no pool: the debug line of a bind
-				// reads the store's (storePlaces).
-				served, problem, retry, err := h.serveVariables(ctx, hit, db, func() redactedPlaces {
-					return storePlaces(db, hit.mock, input.url.EscapedPath())
-				})
-				if err != nil || retry || problem != nil {
-					return nil, retry, err
-				}
-				if commitCursor != nil {
-					commitCursor()
-				}
-				return served, false, nil
+				return nil, false, nil
 			}
+			// The indexed look read no pool: the debug line of a bind
+			// reads the store's (storePlaces).
+			served, problem, retry, err := h.serveVariables(ctx, hit, db, func() redactedPlaces {
+				return storePlaces(db, hit.mock, input.url.EscapedPath())
+			})
+			if err != nil || retry || problem != nil {
+				return nil, retry, err
+			}
+			if commitCursor != nil {
+				commitCursor()
+			}
+			return served, false, nil
 		}
 	}
 	live := liveDestination(ctx, input)
@@ -402,28 +390,7 @@ func (h *HTTP) strictIndexed(ctx context.Context, input *req, db, base integrati
 			return nil, false, err
 		}
 	}
-	if deferredHit != nil || deferredAnswered != nil {
-		fits = sameOrHigherTierFits(fits, deferredHit, deferredHits, own)
-	}
 	if len(fits) == 0 {
-		if deferredHit != nil {
-			if h.exhaustedExactMatch(ctx, input, live, deferredHit, deferredHits, own, db, n) != nil {
-				return nil, false, nil
-			}
-			served, problem, retry, err := h.serveVariables(ctx, deferredHit, db, func() redactedPlaces {
-				return storePlaces(db, deferredHit.mock, input.url.EscapedPath())
-			})
-			if err != nil || retry || problem != nil {
-				return nil, retry, err
-			}
-			if deferredCommit != nil {
-				deferredCommit()
-			}
-			return served, false, nil
-		}
-		if deferredAnswered != nil {
-			return nil, false, nil
-		}
 		return nil, false, nil
 	}
 	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, db, n, statefulMocks)

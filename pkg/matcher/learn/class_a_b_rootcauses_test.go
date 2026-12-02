@@ -274,6 +274,7 @@ func TestA3StepIdGroupInAChangedStartupListField(t *testing.T) {
 		path      = "body.docs.msgs.0.delta.steps.0.headers.Keploy-Test-Name"
 		rec, live = "294e693b-0963-42b8-a8ba-8cdf7fb6d3f1", "22ee59fa-7c10-412d-b6e2-90ad3f5c7e18"
 		withR     = "d4927bdf-978e-42b8-86de-eeb6c761151c"
+		withF     = "35cd9af2-dc5d-412d-a1c4-3e21b56315a6"
 		moved     = "d4927bdf-978e-412d-86de-eeb6c761151c"
 		other     = "ab4e1a5f-ccca-48d0-8fb3-144c278387a7"
 	)
@@ -284,7 +285,10 @@ func TestA3StepIdGroupInAChangedStartupListField(t *testing.T) {
 		}
 		return oPgMock("mock-45", 97*time.Second, "SELECT id FROM suites", rows, "SELECT 4")
 	}
-	raw := RawOf(list("s-1", withR, other), true).ServedAs(1).ServedLive(RawOf(list("s-2", moved, other), true))
+	// Unchanged suite IDs in a startup list whose session changed between runs:
+	// withR holds 42b8 and withF holds 412d in both runs -> chance overlap,
+	// learned whole as uuid4.
+	raw := RawOf(list("s-1", withR, withF, other), true).ServedAs(1).ServedLive(RawOf(list("s-2", withR, withF, other), true))
 	ds := Decide(oInput(path, rec, live, nil, []Raw{raw}))
 	for _, d := range ds {
 		if d.Outcome == OutcomeValue && d.From.Mock == "mock-45" {
@@ -300,7 +304,7 @@ func TestA3StepIdGroupInAChangedStartupListField(t *testing.T) {
 
 	// Realistic multi-id text cell changed elsewhere (its session).
 	cell := func(session string) string {
-		return session + " " + withR + " 35cd9af2-dc5d-412d-a1c4-3e21b56315a6 " + other
+		return session + " " + withR + " " + withF + " " + other
 	}
 	raw2 := RawOf(list("s-0", cell("s-1")), true).ServedAs(1).ServedLive(RawOf(list("s-0", cell("s-2")), true))
 	ds2 := Decide(oInput(path, rec, live, nil, []Raw{raw2}))
@@ -311,5 +315,16 @@ func TestA3StepIdGroupInAChangedStartupListField(t *testing.T) {
 	}
 	if len(ds2) != 1 || ds2[0].At.Word != -1 || ds2[0].Outcome != OutcomeFresh || ds2[0].Format != models.VariableFormatUUID4 {
 		t.Errorf("one changed field: want one whole fresh uuid4 decision, got %d: %s", len(ds2), oDescribe(ds2))
+	}
+
+	// Counter-case (§6(b)): one field genuinely changed its 4-hex group at one
+	// spot from R's group (42b8) to F's group (412d) -> ~2^-32 by chance,
+	// evidence of derivation -> must NOT learn whole uuid4!
+	rawDerived := RawOf(list("s-1", withR, other), true).ServedAs(1).ServedLive(RawOf(list("s-2", moved, other), true))
+	dsDerived := Decide(oInput(path, rec, live, nil, []Raw{rawDerived}))
+	for _, d := range dsDerived {
+		if d.Format == models.VariableFormatUUID4 && d.At.Word == -1 {
+			t.Errorf("FALSE GREEN: changed field holding R's group in R and F's group in F at one spot learned whole uuid4: %s", oDescribe(dsDerived))
+		}
 	}
 }

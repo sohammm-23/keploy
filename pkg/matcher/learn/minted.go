@@ -239,11 +239,22 @@ func (dc *decider) mintedUses(out []Decision, fields []string) ([]Decision, []st
 			continue
 		}
 		if len(group) == 1 && group[0].At.Word == -1 && group[0].Outcome == OutcomeFresh && group[0].Format != "" &&
-			slices.ContainsFunc(ms, func(m mintedValue) bool { return m.shownIn(rec.Value) }) {
-			// A whole auto-minted id (such as a bare v4 UUID) that appears
-			// inside a prefixed minted field in the same call is split back
-			// into its words here so mintedCopy turns each word into a use of
-			// (or conflict against) the minted field's corresponding word.
+			slices.ContainsFunc(ms, func(m mintedValue) bool {
+				if !m.shownIn(rec.Value) {
+					return false
+				}
+				for _, w := range wordTexts(rec.Value) {
+					if !slices.Contains(m.rw, w) {
+						return false
+					}
+				}
+				return true
+			}) {
+			// A whole auto-minted id (such as a bare v4 UUID) whose every word
+			// appears as a word of a prefixed minted field in the same call is
+			// split back into its words here so mintedCopy turns each word into
+			// a use of (or conflict against) the minted field's corresponding
+			// word. Every expanded decision carries a legible line.
 			rw, lw := variables.Words(rec.Value), variables.Words(live.Value)
 			if len(rw) == len(lw) && len(rw) > 0 {
 				expanded := make([]Decision, 0, len(rw))
@@ -255,13 +266,9 @@ func (dc *decider) mintedUses(out []Decision, fields []string) ([]Decision, []st
 					wAt := at
 					wAt.Steps = nil
 					wAt.Word = k
-					expanded = append(expanded, Decision{
-						At:            wAt,
-						Recorded:      r,
-						Full:          l,
-						Outcome:       OutcomeFresh,
-						AnsweredAfter: group[0].AnsweredAfter,
-					})
+					wd := dc.learned(path, wAt, k, r, l, OutcomeFresh, "word "+strconv.Itoa(k)+" of "+dc.in.Mock+" "+path+", made anew here", nil)
+					wd.AnsweredAfter = group[0].AnsweredAfter
+					expanded = append(expanded, wd)
 				}
 				if len(expanded) > 0 {
 					group = expanded
@@ -367,13 +374,9 @@ func (dc *decider) autoMintedUses(out []Decision, fields []string) ([]Decision, 
 					wAt := at
 					wAt.Steps = nil
 					wAt.Word = k
-					expanded = append(expanded, Decision{
-						At:            wAt,
-						Recorded:      r,
-						Full:          l,
-						Outcome:       OutcomeFresh,
-						AnsweredAfter: d.AnsweredAfter,
-					})
+					wd := dc.learned(path, wAt, k, r, l, OutcomeFresh, "word "+strconv.Itoa(k)+" of "+dc.in.Mock+" "+path+", made anew here", nil)
+					wd.AnsweredAfter = d.AnsweredAfter
+					expanded = append(expanded, wd)
 					expandedFields = append(expandedFields, path)
 				}
 				continue

@@ -103,3 +103,24 @@ func TestMockVariableFormatRoundTripAndMerge(t *testing.T) {
 		t.Fatalf("MergeVariables Minted = %+v; want nil", merged["appId"].Minted)
 	}
 }
+
+func TestIsUUIDv4Base64(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"valid v4", "//gF8uLFTE6mVmrCOMi1yQ==", true},
+		{"valid v4 variant 9", "epHDBIstTxmeASxLin1uXw==", true},
+		{"v7 rejected", "AZnxxI9AfDqbfi9tOktcbQ==", false},
+		{"variant 0 rejected", "//gF8uLFTE4GVmrCOMi1yQ==", false},
+		{"wrong length", "//gF8uLF", false},
+		{"canonical string rejected", "fff805f2-e2c5-4c0e-a656-6ac238c8b5c9", false},
+		{"invalid base64", "!!!!----====++++////@@@@", false},
+	}
+	for _, tc := range cases {
+		if got := IsUUIDv4Base64(tc.in); got != tc.want {
+			t.Errorf("%s: IsUUIDv4Base64(%q) = %v; want %v", tc.name, tc.in, got, tc.want)
+		}
+	}
+}

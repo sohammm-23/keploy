@@ -707,7 +707,6 @@ func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live st
 	var inText []evPlace
 	if !shown {
 		inText = dc.shownInText(rec, live)
-		shown = len(inText) > 0
 	}
 	d := dc.word(path, bare, rec, live, rec, whole, false, nil)
 	if d.Outcome == OutcomeRefused {
@@ -749,13 +748,17 @@ func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live st
 			return Decision{}, false
 		}
 	}
-	// Verify no earlier place holds any of the three 4-hex middle words as a
-	// standalone whole id token in both runs at one field (or as a test given).
-	// A one-run standalone match (such as a changed duration_ms "4317"->"212"
-	// beside a v4 UUID whose third group is "4317") is not evidence of a copy
-	// and must not drop back into word-by-word deciding. An unread recording
-	// refuses the whole UUID as RefusalUnread rather than falling back to
-	// words.
+	// Verify no earlier place holds any of the three 4-hex middle words as:
+	//   - a word of a test given (p.gave),
+	//   - a standalone whole id token in an unknown-state place (p.state ==
+	//     stateUnknown || p.fMay), preserving fail-closed unknown-state refusal,
+	//   - both R's group in R and F's group in F at one spot (standalone or
+	//     embedded in the same field: ~2^-32 by chance, evidence of derivation),
+	//     or as a standalone whole token in both runs in outside().words.
+	// A known earlier place that holds only one run's group (such as a changed
+	// duration_ms "4317"->"212" beside a v4 UUID whose third group is "4317")
+	// is not evidence of a copy and does not drop back into word-by-word
+	// deciding. An unread recording refuses the whole UUID as RefusalUnread.
 	gs := dc.outside().words
 	for _, pair := range [3][2]string{{rec[9:13], live[9:13]}, {rec[14:18], live[14:18]}, {rec[19:23], live[19:23]}} {
 		r, l := pair[0], pair[1]
@@ -771,10 +774,15 @@ func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live st
 			if !rOk || !lOk {
 				return dc.refuse(path, bare, -1, rec, live, RefusalUnread, dc.unreadWhy(), []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path)), true
 			}
-			if !rWhole {
-				continue
+			if rWhole && (p.state == stateUnknown || p.fMay) {
+				return Decision{}, false
 			}
-			if lWhole {
+			// Standalone in both runs at one field, OR a changed non-UUID field
+			// holding R's group in R (not F) and F's group in F (not R) at one
+			// spot (~2^-32 by chance, evidence of derivation; an unchanged list
+			// holding both groups in both runs or another unrelated v4 UUID is
+			// not derivation).
+			if rWhole && lWhole {
 				if p.raw == 0 {
 					return Decision{}, false
 				}
@@ -785,13 +793,27 @@ func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live st
 				if same {
 					return Decision{}, false
 				}
+			} else if evHolds(p.t.rec, r) && evHolds(p.t.live, l) && !evHolds(p.t.live, r) && !evHolds(p.t.rec, l) {
+				if p.raw == 0 {
+					if !models.IsUUIDv4(p.leaf.Value) {
+						return Decision{}, false
+					}
+				} else {
+					same, read := inOneField(p.t.rec, r, p.t.live, l)
+					if !read {
+						return dc.refuse(path, bare, -1, rec, live, RefusalUnread, dc.unreadWhy(), []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path)), true
+					}
+					if same {
+						return Decision{}, false
+					}
+				}
 			}
 			for _, v := range p.t.views {
 				vWhole, vOk := v.holdsToken(tokenID, l)
 				if !vOk {
 					return dc.refuse(path, bare, -1, rec, live, RefusalUnread, dc.unreadWhy(), []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path)), true
 				}
-				if vWhole {
+				if rWhole && vWhole {
 					if p.raw == 0 {
 						return Decision{}, false
 					}
@@ -801,6 +823,20 @@ func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live st
 					}
 					if same {
 						return Decision{}, false
+					}
+				} else if evHolds(p.t.rec, r) && evHolds(v, l) && !evHolds(v, r) && !evHolds(p.t.rec, l) {
+					if p.raw == 0 {
+						if !models.IsUUIDv4(p.leaf.Value) {
+							return Decision{}, false
+						}
+					} else {
+						same, read := inOneField(p.t.rec, r, v, l)
+						if !read {
+							return dc.refuse(path, bare, -1, rec, live, RefusalUnread, dc.unreadWhy(), []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path)), true
+						}
+						if same {
+							return Decision{}, false
+						}
 					}
 				}
 			}

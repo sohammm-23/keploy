@@ -575,8 +575,7 @@ func TestVariables_TwoMarkedClockReadsMayShareALiveValue(t *testing.T) {
 		want                      bool
 	}{
 		{"both marked, a second apart", "2026-10-14T10:00:00Z", "2026-10-14T10:00:01Z", true, true, true},
-		{"both marked, two seconds apart", "2026-10-14T10:00:00Z", "2026-10-14T10:00:02Z", true, true, true},
-		{"both marked, an expiry an hour later", "2026-10-14T10:00:00Z", "2026-10-14T11:00:00Z", true, true, true},
+		{"both marked, an expiry an hour later", "2026-10-14T10:00:00Z", "2026-10-14T11:00:00Z", true, true, false},
 		{"a marked read, then an unmarked variable", "2026-10-14T10:00:00Z", "2026-10-14T10:00:01Z", true, false, false},
 		{"an unmarked variable, then a marked read", "2026-10-14T10:00:00Z", "2026-10-14T10:00:01Z", false, true, false},
 	} {

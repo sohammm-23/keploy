@@ -2,6 +2,7 @@ package models
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"maps"
@@ -61,8 +62,14 @@ const VariableSourceDeclared = "declared"
 // VariableFormatUUID4 marks a MockVariable learned whole as a freshly minted
 // RFC 4122 version-4 UUID at its first outgoing appearance (without a
 // keploy.yml minted rule): replay binds it only to a fresh v4 UUID that is
-// neither its recorded value nor any value previously minted in the run.
+// neither its recorded value, a test given, an id served earlier by the replay,
+// nor any value previously minted in the run.
 const VariableFormatUUID4 = "uuid4"
+
+// VariableFormatUUID4Base64 marks a MockVariable learned whole as a freshly
+// minted RFC 4122 version-4 UUID stored as 16 raw bytes in standard base64
+// (such as a MongoDB BSON $binary subtype "04" UUID).
+const VariableFormatUUID4Base64 = "uuid4-base64"
 
 // IsUUIDv4 reports whether s is a canonical RFC 4122 version-4 UUID:
 // 36 ASCII bytes in 8-4-4-4-12 hex form with version nibble '4' at index 14
@@ -92,6 +99,20 @@ func IsUUIDv4(s string) bool {
 		}
 	}
 	return true
+}
+
+// IsUUIDv4Base64 reports whether s is the 24-character standard base64 encoding
+// of a 16-byte RFC 4122 version-4 UUID (version nibble 4 in byte 6, variant
+// bits 10xxxxxx in byte 8).
+func IsUUIDv4Base64(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(raw) != 16 {
+		return false
+	}
+	return raw[6]&0xf0 == 0x40 && raw[8]&0xc0 == 0x80
 }
 
 // MockVariable is where one variable is in one call. A place is written in
@@ -2360,10 +2381,20 @@ type VariableBinding struct {
 	// persistence or upload.
 	Sensitive bool `json:"sensitive,omitempty" yaml:"sensitive,omitempty"`
 	// Clock is, for a binding of a clock variable, its clock reads
-	// (MockVariable.Clock): it may share its live value with another clock
-	// variable's binding whose reads were made in the same second
-	// (ReadInOneSecond), and with no other.
+	// (MockVariable.Clock): under strict times (mock.times: strict) it may
+	// share its live value with another clock variable's binding only when
+	// both reads were made in the same second (ReadInOneSecond, FD-3). Under
+	// the time default (timeForm), two plain reads of now (ClockNow) may also
+	// share a live value when faster replay compresses their recorded gap,
+	// while offset expiries (such as createdAt + 1h) are still refused.
 	Clock []ClockRead `json:"clock,omitempty" yaml:"clock,omitempty"`
+	// ClockNow marks a binding taken under the time default (timeForm) from a
+	// plain read of the current clock (not an offset expiry such as now+1h or
+	// now+24h, and never under mock.times: strict). Two ClockNow bindings (or
+	// one beside a patched test-clock ClockForm binding) may share a live value
+	// in fast replay even when their recorded timestamps stood more than a
+	// second apart across calls (variables.TwoValues).
+	ClockNow bool `json:"clockNow,omitempty" yaml:"clock_now,omitempty"`
 	// ClockForm is, for a binding taken from a client test request leaf that
 	// keploy proved was read from the test process's patched clock, the
 	// time-default form of that value (learn.TimeForm, e.g. "number 9999999999"
