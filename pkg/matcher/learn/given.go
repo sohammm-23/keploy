@@ -76,10 +76,14 @@ func oneSlotEach(slots []evPlace) []evPlace {
 // read, and what the value's line adds; slots as they are, and "", where it
 // cannot (two sources). c's leaf is the changed field's whole text.
 //
-// (a) A slot whose whole text is the field's in both runs is its source: one
-// that holds only the moment's word in another text does not compete (a
-// suite renamed from "e2e-vh-<nanos>" to "e2e-vh-<nanos>-renamed", the name
-// written the second's).
+// (a) A slot that holds the field's whole text in both runs — equal to it, or
+// embedded at non-identifier boundaries when the field carries more than the
+// instant alone — is its source: slots that hold only the moment's word in
+// another text do not compete (a suite renamed from "e2e-vh-<nanos>" to
+// "e2e-vh-<nanos>-renamed", a refresh token inside a logout Cookie beside
+// earlier session cookies, or a redirect host inside a redirect URI beside
+// sibling hosts). A bare instant requires exact equality so a timestamp inside
+// an unrelated header does not beat a token claim.
 //
 // (b) Slots that hold one and the same whole text in both runs are one value
 // the client sent again (a name, a session cookie), its place the first
@@ -97,10 +101,23 @@ func oneSource(slots []evPlace, c changedInstant) ([]evPlace, string) {
 		return slots, ""
 	}
 	rec, live := c.leaf()
-	src := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool { return p.rec != rec || p.live != live })
+	bare := rec == c.r && live == c.l
+	holds := func(p evPlace) bool {
+		if bare {
+			return p.rec == rec && p.live == live
+		}
+		return slotHoldsWhole(p.rec, rec) && slotHoldsWhole(p.live, live)
+	}
+	src := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool { return !holds(p) })
+	dropped := ""
+	if len(src) > 0 && len(src) < len(slots) {
+		word := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool {
+			return slices.ContainsFunc(src, func(q evPlace) bool { return q.name == p.name })
+		})
+		dropped = "; " + strings.Join(names(word), ", ") + " held only its word"
+	}
 	if len(src) == 1 {
-		word := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool { return p.name == src[0].name })
-		return src, "; " + strings.Join(names(word), ", ") + " held only its word"
+		return src, dropped
 	}
 	if len(src) == 0 {
 		src = slots
@@ -112,7 +129,43 @@ func oneSource(slots []evPlace, c changedInstant) ([]evPlace, string) {
 		}
 	}
 	again := slices.DeleteFunc(slices.Clone(src), func(p evPlace) bool { return p.name == first.name })
-	return []evPlace{first}, "; sent again: " + strings.Join(names(again), ", ") + ", first sent at " + first.name
+	return []evPlace{first}, "; sent again: " + strings.Join(names(again), ", ") + ", first sent at " + first.name + dropped
+}
+
+// slotHoldsWhole reports whether slot text s holds field value v whole without
+// being glued to identifier bytes (word bytes, '-', '_', or '.') on either
+// side: "refresh_token=<R>; ..." holds <R> and
+// "com.example.player://media.<host>/callback" holds "media.<host>", whereas
+// "e2e-vh-<n>-renamed-2" does not hold "e2e-vh-<n>-renamed",
+// "sub.media.<host>" does not hold "media.<host>", and "x<v>z" does not hold
+// <v>.
+func slotHoldsWhole(s, v string) bool {
+	if v == "" {
+		return false
+	}
+	if s == v {
+		return true
+	}
+	for i := 0; i <= len(s)-len(v); {
+		j := strings.Index(s[i:], v)
+		if j < 0 {
+			return false
+		}
+		at := i + j
+		beforeOK := at == 0 || !slotGlueByte(s[at-1])
+		afterOK := at+len(v) == len(s) || !slotGlueByte(s[at+len(v)])
+		if beforeOK && afterOK {
+			return true
+		}
+		i = at + 1
+	}
+	return false
+}
+
+// slotGlueByte reports whether c continues an identifier, slug, or dotted host
+// around a field value embedded inside a larger slot text.
+func slotGlueByte(c byte) bool {
+	return idByte(c) || c == '.'
 }
 
 // bareStamp reports whether t's text is, whole, one instant of a second or a
