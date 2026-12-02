@@ -728,7 +728,7 @@ func collapsedUUID(held, b Binding) bool {
 }
 
 func uuidCollapsedWithWord(whole, word Binding) bool {
-	if whole.WordRun != "" || !models.IsUUIDv4(whole.Value) || !models.IsUUIDv4(whole.Recorded) {
+	if whole.Format != models.VariableFormatUUID4 || whole.WordRun != "" || !models.IsUUIDv4(whole.Value) || !models.IsUUIDv4(whole.Recorded) {
 		return false
 	}
 	if word.WordRun == "" && !strings.Contains(word.Place, "#") {
