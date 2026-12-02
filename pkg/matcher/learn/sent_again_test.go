@@ -436,6 +436,20 @@ func TestARefreshTokenSentBackInACookieIsBoundAtThatCookie(t *testing.T) {
 		if dsS := Decide(inSub); len(dsS) != 1 || dsS[0].Refusal == nil || dsS[0].Refusal.Kind != RefusalTwoSources {
 			t.Fatalf("n3 (subdomain prefix) = %s; want RefusalTwoSources", oDescribe(dsS))
 		}
+		// Glued occurrence before a whole occurrence in the same URI still binds.
+		rGluedThenWhole := "com.example.player://xmedia." + host(r.rNanos) + "/callback#media." + host(r.rNanos)
+		fGluedThenWhole := "com.example.player://xmedia." + host(r.fNanos) + "/callback#media." + host(r.fNanos)
+		earlierGluedThenWhole := clientSent(t,
+			[]string{"post-oauth-register-1", "post-oauth-register-2"},
+			[]*models.HTTPReq{regReq(rCB, r.rReq), regReq(rGluedThenWhole, r.rReq.Add(r.sendGap))},
+			[]*models.HTTPReq{regReq(fCB, r.fReq), regReq(fGluedThenWhole, r.fReq.Add(r.sendGap))},
+		)
+		inGluedThenWhole := iCall("body.docs.msgs.0.client_domains.0", String, "media."+host(r.rNanos), "media."+host(r.fNanos),
+			r.rReq.Add(2*r.sendGap), r.fReq.Add(2*r.sendGap), nil, earlierGluedThenWhole, nil)
+		inGluedThenWhole.Drifts = oClientDrifts()
+		if dsGW := Decide(inGluedThenWhole); len(dsGW) != 1 || dsGW[0].Outcome != OutcomeValue || dsGW[0].From.Mock != "test case post-oauth-register-2" || dsGW[0].From.Path != "body.redirect_uris[0]" || !dsGW[0].From.Client {
+			t.Fatalf("glued occurrence before whole occurrence in same URI = %s; want OutcomeValue from test case post-oauth-register-2 body.redirect_uris[0]", oDescribe(dsGW))
+		}
 	})
 
 	t.Run("bare second inside a header does not beat a session JWT", func(t *testing.T) {
@@ -453,6 +467,106 @@ func TestARefreshTokenSentBackInACookieIsBoundAtThatCookie(t *testing.T) {
 		ds := Decide(authTimeCall(r.rSecond, r.fSecond, r.rReq.Add(2*r.sendGap), r.fReq.Add(2*r.sendGap), earlier))
 		if len(ds) != 1 || ds[0].Refusal == nil || ds[0].Refusal.Kind != RefusalTwoSources {
 			t.Fatalf("bare second in X-Meta beside session JWT = %s; want RefusalTwoSources", oDescribe(ds))
+		}
+	})
+
+	t.Run("second-resolution value with constant affix in unrelated header stays two sources", func(t *testing.T) {
+		earlier := clientSent(t,
+			[]string{"post-auth-temp-code-1", "post-auth-other-1"},
+			[]*models.HTTPReq{
+				{Method: "POST", URL: "http://localhost:8083/auth/temp-code", Timestamp: r.rReq, Header: map[string]string{"Cookie": "jwt_token_staging=" + signInJWT(r.rSecond), "Host": "localhost:8083"}},
+				{Method: "POST", URL: "http://localhost:8083/auth/other", Timestamp: r.rReq.Add(r.sendGap), Header: map[string]string{"X-Meta": "ts=" + nanos(r.rSecond) + "; trace=abc", "Host": "localhost:8083"}},
+			},
+			[]*models.HTTPReq{
+				{Method: "POST", URL: "http://localhost:8083/auth/temp-code", Timestamp: r.fReq, Header: map[string]string{"Cookie": "jwt_token_staging=" + signInJWT(r.fSecond), "Host": "localhost:8083"}},
+				{Method: "POST", URL: "http://localhost:8083/auth/other", Timestamp: r.fReq.Add(r.sendGap), Header: map[string]string{"X-Meta": "ts=" + nanos(r.fSecond) + "; trace=abc", "Host": "localhost:8083"}},
+			},
+		)
+		in := iCall("body.docs.msgs.0.stamp", String, "ts="+nanos(r.rSecond), "ts="+nanos(r.fSecond),
+			r.rReq.Add(2*r.sendGap), r.fReq.Add(2*r.sendGap), nil, earlier, nil)
+		in.Drifts = clockedDrifts()
+		ds := Decide(in)
+		if len(ds) != 1 || ds[0].Refusal == nil || ds[0].Refusal.Kind != RefusalTwoSources {
+			t.Fatalf("constant-affix second in X-Meta beside session JWT = %s; want RefusalTwoSources", oDescribe(ds))
+		}
+	})
+
+	t.Run("exact suite name takes priority over embedded note", func(t *testing.T) {
+		rName, fName := "e2e-vh-"+nanos(r.rNanos)+"-renamed", "e2e-vh-"+nanos(r.fNanos)+"-renamed"
+		earlierNote := clientSent(t,
+			[]string{"post-query-36", "post-query-38"},
+			[]*models.HTTPReq{
+				e2eQuery("NoteTestSuite", `{"note":"renamed to `+rName+` today"}`, r.rReq),
+				e2eQuery("UpdateTestSuite", `{"testSuiteInput":{"name":"`+rName+`"}}`, r.rReq.Add(r.sendGap)),
+			},
+			[]*models.HTTPReq{
+				e2eQuery("NoteTestSuite", `{"note":"renamed to `+fName+` today"}`, r.fReq),
+				e2eQuery("UpdateTestSuite", `{"testSuiteInput":{"name":"`+fName+`"}}`, r.fReq.Add(r.sendGap)),
+			},
+		)
+		dsNote := r.clientValue("body.docs.msgs.0.delta.name", String, rName, fName, earlierNote)
+		if len(dsNote) != 1 || dsNote[0].Outcome != OutcomeValue || dsNote[0].From.Mock != "test case post-query-38" || dsNote[0].From.Path != "body.variables.testSuiteInput.name" || !dsNote[0].From.Client {
+			t.Fatalf("exact suite name beside embedded note = %s; want OutcomeValue at test case post-query-38", oDescribe(dsNote))
+		}
+	})
+
+	t.Run("exact suite name sent twice takes priority over embedded mention", func(t *testing.T) {
+		rDel, fDel := "e2e-del-"+nanos(r.rNanos), "e2e-del-"+nanos(r.fNanos)
+		earlierDup := clientSent(t,
+			[]string{"post-query-45", "post-query-46", "post-query-47"},
+			[]*models.HTTPReq{
+				e2eQuery("InsertTestSuite", `{"testSuiteInput":{"name":"`+rDel+`"}}`, r.rReq),
+				e2eQuery("DeleteTestSuite", `{"testSuiteInput":{"name":"`+rDel+`"}}`, r.rReq.Add(r.sendGap)),
+				e2eQuery("AuditTestSuite", `{"note":"name:`+rDel+`"}`, r.rReq.Add(2*r.sendGap)),
+			},
+			[]*models.HTTPReq{
+				e2eQuery("InsertTestSuite", `{"testSuiteInput":{"name":"`+fDel+`"}}`, r.fReq),
+				e2eQuery("DeleteTestSuite", `{"testSuiteInput":{"name":"`+fDel+`"}}`, r.fReq.Add(r.sendGap)),
+				e2eQuery("AuditTestSuite", `{"note":"name:`+fDel+`"}`, r.fReq.Add(2*r.sendGap)),
+			},
+		)
+		inDup := iCall("body.docs.msgs.0.delta.name", String, rDel, fDel,
+			r.rReq.Add(3*r.sendGap), r.fReq.Add(3*r.sendGap), nil, earlierDup, nil)
+		inDup.Drifts = oClientDrifts()
+		dsDup := Decide(inDup)
+		if len(dsDup) != 1 || dsDup[0].Outcome != OutcomeValue || dsDup[0].From.Mock != "test case post-query-45" || dsDup[0].From.Path != "body.variables.testSuiteInput.name" || !dsDup[0].From.Client {
+			t.Fatalf("exact suite name sent twice beside embedded mention = %s; want OutcomeValue at test case post-query-45", oDescribe(dsDup))
+		}
+		if want := "; sent again: test case post-query-46 body.variables.testSuiteInput.name, first sent at test case post-query-45 body.variables.testSuiteInput.name"; !strings.Contains(dsDup[0].Line, want) {
+			t.Errorf("line %q does not contain %q", dsDup[0].Line, want)
+		}
+	})
+
+	t.Run("exact refresh token body field outranks embedded logout header and session cookie", func(t *testing.T) {
+		rTok := cliRefreshJWT(r.rSecond, "cli-jti-exact-1", "cmVmc2lnMQ")
+		fTok := cliRefreshJWT(r.fSecond, "cli-jti-exact-2", "cmVmc2lnMg")
+		earlierTok := clientSent(t,
+			[]string{"post-auth-temp-code-1", "post-auth-refresh-1", "post-auth-logout-1"},
+			[]*models.HTTPReq{
+				{Method: "POST", URL: "http://localhost:8083/auth/temp-code", Timestamp: r.rReq, Header: map[string]string{"Cookie": "jwt_token_staging=" + signInJWT(r.rSecond), "Host": "localhost:8083"}},
+				{Method: "POST", URL: "http://localhost:8083/auth/refresh", Timestamp: r.rReq.Add(r.sendGap), Header: map[string]string{"Content-Type": "application/json", "Host": "localhost:8083"}, Body: `{"refresh_token":"` + rTok + `"}`},
+				{Method: "POST", URL: "http://localhost:8083/auth/logout", Timestamp: r.rReq.Add(2 * r.sendGap), Header: map[string]string{"Authorization": "Bearer " + rTok, "Host": "localhost:8083"}},
+			},
+			[]*models.HTTPReq{
+				{Method: "POST", URL: "http://localhost:8083/auth/temp-code", Timestamp: r.fReq, Header: map[string]string{"Cookie": "jwt_token_staging=" + signInJWT(r.fSecond), "Host": "localhost:8083"}},
+				{Method: "POST", URL: "http://localhost:8083/auth/refresh", Timestamp: r.fReq.Add(r.sendGap), Header: map[string]string{"Content-Type": "application/json", "Host": "localhost:8083"}, Body: `{"refresh_token":"` + fTok + `"}`},
+				{Method: "POST", URL: "http://localhost:8083/auth/logout", Timestamp: r.fReq.Add(2 * r.sendGap), Header: map[string]string{"Authorization": "Bearer " + fTok, "Host": "localhost:8083"}},
+			},
+		)
+		inTok := iCall("body.cmd.filter.token", String, rTok, fTok, r.rReq.Add(3*r.sendGap), r.fReq.Add(3*r.sendGap), nil, earlierTok, nil)
+		inTok.Drifts = clockedDrifts()
+		dsTok := Decide(inTok)
+		var authD *Decision
+		for i := range dsTok {
+			if dsTok[i].Outcome == OutcomeRefused {
+				t.Fatalf("exact refresh token beside Bearer logout header refused: %s", oDescribe(dsTok))
+			}
+			if dsTok[i].Recorded == strconv.FormatInt(r.rSecond, 10) && dsTok[i].Full == strconv.FormatInt(r.fSecond, 10) {
+				authD = &dsTok[i]
+			}
+		}
+		if authD == nil || authD.Outcome != OutcomeValue || authD.From.Mock != "test case post-auth-refresh-1" || authD.From.Path != "body.refresh_token" || !authD.From.Client {
+			t.Fatalf("exact refresh token auth_time = %s; want OutcomeValue at test case post-auth-refresh-1 body.refresh_token", oDescribe(dsTok))
 		}
 	})
 }

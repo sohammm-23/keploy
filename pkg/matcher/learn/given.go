@@ -76,14 +76,17 @@ func oneSlotEach(slots []evPlace) []evPlace {
 // read, and what the value's line adds; slots as they are, and "", where it
 // cannot (two sources). c's leaf is the changed field's whole text.
 //
-// (a) A slot that holds the field's whole text in both runs — equal to it, or
-// embedded at non-identifier boundaries when the field carries more than the
-// instant alone — is its source: slots that hold only the moment's word in
-// another text do not compete (a suite renamed from "e2e-vh-<nanos>" to
-// "e2e-vh-<nanos>-renamed", a refresh token inside a logout Cookie beside
+// (a) A slot whose whole text equals the field's in both runs is its source:
+// slots that hold only the moment's word (or embed the field inside a larger
+// text) do not compete (a suite renamed from "e2e-vh-<nanos>" to
+// "e2e-vh-<nanos>-renamed", or a refresh token sent whole in a request body
+// beside a Bearer logout header). When no slot equals the field exactly, a
+// slot that holds the field's whole text embedded at non-identifier boundaries
+// in both runs is its source (a refresh token inside a logout Cookie beside
 // earlier session cookies, or a redirect host inside a redirect URI beside
-// sibling hosts). A bare instant requires exact equality so a timestamp inside
-// an unrelated header does not beat a token claim.
+// sibling hosts), provided the field carries more than a bare instant or a
+// second-resolution instant with a constant affix ("ts=<sec>"): otherwise a
+// timestamp inside an unrelated header could beat a token claim.
 //
 // (b) Slots that hold one and the same whole text in both runs are one value
 // the client sent again (a name, a session cookie), its place the first
@@ -101,14 +104,26 @@ func oneSource(slots []evPlace, c changedInstant) ([]evPlace, string) {
 		return slots, ""
 	}
 	rec, live := c.leaf()
-	bare := rec == c.r && live == c.l
-	holds := func(p evPlace) bool {
-		if bare {
-			return p.rec == rec && p.live == live
+	// Exact holders always take priority (main's rule (a)): if any slot equals
+	// the field's whole text in both runs, embedded holders do not compete.
+	src := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool { return p.rec != rec || p.live != live })
+	if len(src) == 0 {
+		// leaf() returns (c.r, c.l) together whenever !c.text. A bare instant,
+		// or a second-resolution (or coarser) instant whose surrounding text
+		// is identical in both runs ("ts=<sec>"), must not use the embedded
+		// tier: two reads in one second look alike, so an unrelated header
+		// carrying that affix must not beat a token claim.
+		bare := rec == c.r && live == c.l
+		if !bare && c.rm != nil && c.lm != nil && c.rm.res >= time.Second && c.lm.res >= time.Second &&
+			strings.Replace(rec, c.r, "", 1) == strings.Replace(live, c.l, "", 1) {
+			bare = true
 		}
-		return slotHoldsWhole(p.rec, rec) && slotHoldsWhole(p.live, live)
+		if !bare {
+			src = slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool {
+				return !slotHoldsWhole(p.rec, rec) || !slotHoldsWhole(p.live, live)
+			})
+		}
 	}
-	src := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool { return !holds(p) })
 	dropped := ""
 	if len(src) > 0 && len(src) < len(slots) {
 		word := slices.DeleteFunc(slices.Clone(slots), func(p evPlace) bool {
