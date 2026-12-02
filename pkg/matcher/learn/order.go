@@ -307,6 +307,7 @@ func (dc *decider) decide() ([]Decision, []string) {
 		}
 	}
 	out, fields = dc.mintedUses(out, fields)
+	out, fields = dc.autoMintedUses(out, fields)
 	dc.oneValue(out, fields)
 	if dc.x.unread() {
 		// A recording keploy could not read again: every change of the
@@ -692,7 +693,7 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 //     and freshness, and the decision line explicitly states
 //     "whole UUID bound at first appearance <mock> <path>".
 func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live string, rd textReading) (Decision, bool) {
-	if len(rd.Instants) > 0 || len(bare.Steps) > 0 || rec == live {
+	if len(rd.Instants) > 0 || len(bare.Steps) > 0 || len(rd.At.Steps) > 0 || rec == live {
 		return Decision{}, false
 	}
 	if !models.IsUUIDv4(rec) || !models.IsUUIDv4(live) {

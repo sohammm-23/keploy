@@ -233,4 +233,81 @@ func TestWholeV4UUIDFailClosedGuards(t *testing.T) {
 			t.Fatalf("unread = %s; want RefusalUnread", oDescribe(ds))
 		}
 	})
+
+	t.Run("same-call bare v4 UUID links embedded prefix copy and refuses round-F mismatch without mentioning keploy.yml", func(t *testing.T) {
+		mk := func(recID, liveID, recRef, liveRef string) Input {
+			rec := Shape{Leaves: map[string]Leaf{
+				"body._id": {Path: "body._id", Type: String, Value: recID},
+				"body.ref": {Path: "body.ref", Type: String, Value: recRef},
+			}}
+			live := Shape{Leaves: map[string]Leaf{
+				"body._id": {Path: "body._id", Type: String, Value: liveID},
+				"body.ref": {Path: "body.ref", Type: String, Value: liveRef},
+			}}
+			return Input{
+				Mock:    "mock-insert",
+				Rec:     rec,
+				Live:    live,
+				Drift:   []string{"body._id", "body.ref"},
+				PlaceOf: func(l Leaf, _ bool) (string, bool) { return l.Path, true },
+				Caps:    Caps{BindAtWord: true, AnswerAtWord: true, FViewStated: true},
+			}
+		}
+		ds := Decide(mk(recUUID, liveUUID, "apps/"+recUUID, "apps/"+liveUUID))
+		if len(ds) != 6 {
+			t.Fatalf("same-call embedded copy = %d decisions (%s); want 1 whole bind + 5 word uses", len(ds), oDescribe(ds))
+		}
+		if ds[0].Outcome != OutcomeFresh || ds[0].At.Word != -1 || ds[0].Format != models.VariableFormatUUID4 {
+			t.Fatalf("id decision = %+v; want whole OutcomeFresh Format=uuid4", ds[0])
+		}
+		for i := 1; i < len(ds); i++ {
+			if ds[i].Outcome != OutcomeValue || ds[i].From.Path != "body._id" || ds[i].FromAt.Word != i-1 {
+				t.Fatalf("ref word %d = %+v; want OutcomeValue from body._id word %d", i, ds[i], i-1)
+			}
+			if strings.Contains(ds[i].Line, "keploy.yml's rule") || strings.Contains(ds[i].Line, "declares minted") {
+				t.Fatalf("auto-minted copy line must not claim a keploy.yml minted rule: %q", ds[i].Line)
+			}
+		}
+		otherUUID := "11111111-2222-4333-8444-555555555555"
+		dsBad := Decide(mk(recUUID, liveUUID, "apps/"+recUUID, "apps/"+otherUUID))
+		refused := 0
+		for _, d := range dsBad {
+			if d.Outcome == OutcomeRefused && d.Refusal != nil && d.Refusal.Kind == RefusalTwoSources {
+				refused++
+				if strings.Contains(d.Line, "keploy.yml's rule") || strings.Contains(d.Line, "declares minted") {
+					t.Fatalf("auto-minted mismatch refusal must not claim a keploy.yml minted rule: %q", d.Line)
+				}
+			}
+		}
+		if refused != 5 {
+			t.Fatalf("mismatched embedded copy refused %d words (%s); want 5 RefusalTwoSources", refused, oDescribe(dsBad))
+		}
+	})
+
+	t.Run("same-call prefixed id first links later bare v4 UUID to its words", func(t *testing.T) {
+		rec := Shape{Leaves: map[string]Leaf{
+			"body._id": {Path: "body._id", Type: String, Value: "apps/" + recUUID},
+			"body.ref": {Path: "body.ref", Type: String, Value: recUUID},
+		}}
+		live := Shape{Leaves: map[string]Leaf{
+			"body._id": {Path: "body._id", Type: String, Value: "apps/" + liveUUID},
+			"body.ref": {Path: "body.ref", Type: String, Value: liveUUID},
+		}}
+		ds := Decide(Input{
+			Mock:    "mock-insert",
+			Rec:     rec,
+			Live:    live,
+			Drift:   []string{"body._id", "body.ref"},
+			PlaceOf: func(l Leaf, _ bool) (string, bool) { return l.Path, true },
+			Caps:    Caps{BindAtWord: true, AnswerAtWord: true, FViewStated: true},
+		})
+		if len(ds) != 10 {
+			t.Fatalf("prefixed-first = %d decisions (%s); want 5 binds + 5 uses", len(ds), oDescribe(ds))
+		}
+		for i := 5; i < 10; i++ {
+			if ds[i].Outcome != OutcomeValue || ds[i].From.Path != "body._id" {
+				t.Fatalf("ref decision %d = %+v; want OutcomeValue from body._id", i, ds[i])
+			}
+		}
+	})
 }
