@@ -2405,3 +2405,91 @@ func TestOutcomeAWordNoEarlierPlaceGaveInFIsRefusedWhateverTheServeOrder(t *test
 		t.Errorf("another test's answer kept the recorded word, one serve not numbered: %d decisions of %d words, %s; want one each, naming mock-x first", n, len(ds), oDescribe([]Decision{d}))
 	}
 }
+
+// A bare short word under unreadFloorBits in both runs (such as an elapsed
+// duration in ms going from "3" at record to "200" in round F) stands whole
+// in some start-up recording by chance, whether round F served that recording
+// as recorded or changed (a connectionId or local counter). Because round F's
+// view already shows the value did not follow the place, heldWhole sets the
+// place aside so the value is learned fresh rather than refused as a conflict.
+// Fail-closed guards stay intact: a moved field that gave the value in both
+// runs binds as a Value; a word at or above unreadFloorBits in either run
+// ("3" to "968291", or a 52-bit bare word) stays a conflict; and a token
+// around a short word ("blue-17") stays a conflict.
+func TestOutcomeABareShortWordAtAChangedStartUpPlaceIsChance(t *testing.T) {
+	const path = "body.docs.msgs.0.eventDetails.duration_ms.$numberLong"
+	startup := func(n int, body, view func(i int) string) []Raw {
+		raw := make([]Raw, n)
+		for i := range raw {
+			name, at := fmt.Sprintf("mock-%d", i+3), eRecAt.Add(-time.Duration(900-10*i)*time.Millisecond)
+			answer := func(b string) *models.Mock {
+				return &models.Mock{Name: name, Kind: models.HTTP, Spec: models.MockSpec{
+					// Use HTTP status 201 so status 200 does not collide with round F's "200".
+					HTTPReq: &models.HTTPReq{Method: "POST", URL: "/admin/hello"}, HTTPResp: &models.HTTPResp{StatusCode: 201, Body: b},
+					ReqTimestampMock: at, ResTimestampMock: at.Add(time.Millisecond),
+				}}
+			}
+			r := RawOf(answer(body(i)), true).ServedAs(i + 1)
+			if view == nil {
+				raw[i] = r.ServedAsRecorded()
+			} else {
+				raw[i] = r.ServedLive(RawOf(answer(view(i)), true))
+			}
+		}
+		return raw
+	}
+	hello := func(conn int) string {
+		return fmt.Sprintf(`{"isWritablePrimary":true,"platform":"go1.25.3","connectionId":%d,"maxWireVersion":21,"ok":1}`, conn)
+	}
+	counter := func(n string) func(i int) string {
+		return func(i int) string { return fmt.Sprintf(`{"isWritablePrimary":true,"n":%s,"connectionId":%d}`, n, 41+i) }
+	}
+	decide := func(rec, live string, raw []Raw) Decision {
+		return oWord(t, Decide(costCall(clockedDrifts(), path, rec, live, eRecAt, nil, raw, nil, nil)), rec, live)
+	}
+
+	for _, c := range []struct {
+		what       string
+		body, view func(i int) string
+	}{
+		{"the start-up served as recorded", func(i int) string { return hello(41 + i) }, nil},
+		{"the start-up changed elsewhere (connectionId), 3 in a field it kept", func(i int) string { return hello(41 + i) }, func(i int) string { return hello(57 + i) }},
+		{"the start-up changed the field that held 3 (3 to 9)", counter("3"), counter("9")},
+	} {
+		d := decide("3", "200", startup(3, c.body, c.view))
+		costFresh(t, c.what, d)
+		if d.Outcome == OutcomeFresh && (!strings.Contains(d.Line, "mock-3") || !strings.Contains(d.Line, "set aside")) {
+			t.Errorf("%s: line %q; want it to name mock-3 set aside", c.what, d.Line)
+		}
+	}
+
+	// Fail-closed guard (4): a changed start-up field that gave 3 in R and 200
+	// in F binds the call's value to mock-3.
+	if d := decide("3", "200", startup(3, counter("3"), counter("200"))); d.Outcome != OutcomeValue || d.From.Mock != "mock-3" {
+		t.Errorf("3 to 200 where mock-3's field went 3 to 200: %s; want a value bound to mock-3", oDescribe([]Decision{d}))
+	}
+
+	// Fail-closed guard (5): a 52-bit bare word at a changed start-up place
+	// that did not follow it stays a conflict naming mock-3.
+	long := func(v string) func(i int) string {
+		return func(i int) string { return fmt.Sprintf(`{"ref":"%s","connectionId":%d}`, v, 41+i) }
+	}
+	costRefused(t, "a 52-bit bare word at a changed start-up place that did not follow it",
+		decide("Q7K29QXMZ8LP", "R2M81LZ0XQ4V", startup(1, long("Q7K29QXMZ8LP"), long("ZZ81LZ0XQ4VA"))), costConflict, "mock-3")
+
+	// Fail-closed guard (6): a whole token around a short word ("blue-17") at
+	// a changed start-up place that moved it refuses each word as a conflict.
+	tag := func(v string) func(i int) string {
+		return func(i int) string { return fmt.Sprintf(`{"tag":"%s","connectionId":%d}`, v, 41+i) }
+	}
+	ds := Decide(costCall(clockedDrifts(), "body.note", "blue-17", "red-42", eRecAt, nil, startup(1, tag("blue-17"), tag("green-9")), nil, nil))
+	for _, wd := range [][2]string{{"blue", "red"}, {"17", "42"}} {
+		costRefused(t, "a word of blue-17 at a changed start-up place that moved the token", oWord(t, ds, wd[0], wd[1]), costConflict, "mock-3")
+	}
+
+	// Fail-closed guard (7): both runs' words must be under unreadFloorBits;
+	// a short recorded word ("3") paired with a 6-digit round-F word ("968291")
+	// stays a conflict naming mock-3.
+	costRefused(t, "short recorded word 3 paired with 6-digit live word 968291 at a changed start-up place",
+		decide("3", "968291", startup(1, counter("3"), counter("9"))), costConflict, "mock-3")
+}

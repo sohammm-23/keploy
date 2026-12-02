@@ -889,7 +889,15 @@ func tokenIn(t *readerText, kind tokenKind, tok string) bool {
 // or the start-up).
 func heldWhole(p evPlace, w readWord, rec string) bool {
 	// No token around it: the word is a whole token of its own (no ID byte
-	// beside it).
+	// beside it). One under unreadFloorBits in both runs (one or two
+	// characters, three digits) stands whole all over a set, at places round
+	// F moved as at those it gave alike, so it names no source: a measured
+	// "3" ms beside a start-up recording's "3" is chance, set aside, never
+	// a conflict. Round F's view there already shows the value did not
+	// follow the place.
+	if len(w.Tokens) == 0 && wordBits(w.Rec) < unreadFloorBits && wordBits(w.Live) < unreadFloorBits {
+		return false
+	}
 	return !p.same() && (tokenIn(p.t.rec, tokenID, rec) || len(w.Tokens) == 0 && tokenIn(p.t.rec, tokenID, w.Rec) ||
 		slices.ContainsFunc(w.Tokens, func(t wholeToken) bool { return tokenIn(p.t.rec, t.Kind, t.Rec) }))
 }
