@@ -750,43 +750,64 @@ func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live st
 		}
 	}
 	// Verify no earlier place holds any of the three 4-hex middle words as a
-	// standalone whole id token (or as a test given).
+	// standalone whole id token in both runs at one field (or as a test given).
+	// A one-run standalone match (such as a changed duration_ms "4317"->"212"
+	// beside a v4 UUID whose third group is "4317") is not evidence of a copy
+	// and must not drop back into word-by-word deciding. An unread recording
+	// refuses the whole UUID as RefusalUnread rather than falling back to
+	// words.
 	gs := dc.outside().words
 	for _, pair := range [3][2]string{{rec[9:13], live[9:13]}, {rec[14:18], live[14:18]}, {rec[19:23], live[19:23]}} {
 		r, l := pair[0], pair[1]
 		if r == l {
 			continue
 		}
-		if slices.ContainsFunc(dc.ps, func(p evPlace) bool {
+		for _, p := range dc.ps {
 			if p.gave && (evHolds(p.t.rec, r) || evHolds(p.t.live, l)) {
-				return true
+				return Decision{}, false
 			}
 			rWhole, rOk := p.t.rec.holdsToken(tokenID, r)
 			lWhole, lOk := p.t.live.holdsToken(tokenID, l)
 			if !rOk || !lOk {
-				return true
+				return dc.refuse(path, bare, -1, rec, live, RefusalUnread, dc.unreadWhy(), []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path)), true
 			}
-			if rWhole && (!p.same() || p.state != stateBefore) {
-				return true
+			if !rWhole {
+				continue
 			}
-			if lWhole && (!p.same() || p.state != stateBefore) {
-				return true
+			if lWhole {
+				if p.raw == 0 {
+					return Decision{}, false
+				}
+				same, read := inOneField(p.t.rec, r, p.t.live, l)
+				if !read {
+					return dc.refuse(path, bare, -1, rec, live, RefusalUnread, dc.unreadWhy(), []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path)), true
+				}
+				if same {
+					return Decision{}, false
+				}
 			}
-			if rWhole && slices.ContainsFunc(p.t.views, func(v *readerText) bool { h, ok := v.holdsToken(tokenID, l); return h || !ok }) {
-				return true
+			for _, v := range p.t.views {
+				vWhole, vOk := v.holdsToken(tokenID, l)
+				if !vOk {
+					return dc.refuse(path, bare, -1, rec, live, RefusalUnread, dc.unreadWhy(), []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path)), true
+				}
+				if vWhole {
+					if p.raw == 0 {
+						return Decision{}, false
+					}
+					same, read := inOneField(p.t.rec, r, v, l)
+					if !read {
+						return dc.refuse(path, bare, -1, rec, live, RefusalUnread, dc.unreadWhy(), []string{p.name}, Edit{Kind: EditReRecord}, dc.fieldNoise(path)), true
+					}
+					if same {
+						return Decision{}, false
+					}
+				}
 			}
-			return false
-		}) {
-			return Decision{}, false
 		}
 		inR, inF := oh.holding(r), oh.holding(l)
 		for j := range inR {
-			if gs[j].holdsWholeID(r) {
-				return Decision{}, false
-			}
-		}
-		for j := range inF {
-			if gs[j].holdsWholeID(l) {
+			if _, ok := inF[j]; ok && gs[j].holdsWholeID(r) && gs[j].holdsWholeID(l) {
 				return Decision{}, false
 			}
 		}
