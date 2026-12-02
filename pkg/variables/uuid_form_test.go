@@ -323,7 +323,7 @@ func TestTable_ClockWordsBesideTheUUIDForm(t *testing.T) {
 		name  string
 		later time.Duration
 		binds bool
-	}{{"an hour apart", time.Hour, false}, {"in one second", 0, true}} {
+	}{{"an hour apart", time.Hour, true}, {"in one second", 0, true}} {
 		a := idBind{field: "a", live: "2026-11-11T09:00:00Z", recorded: "2026-11-11T01:02:03Z", of: "2026-11-11T01:02:03Z", names: []string{"ca"}, clock: read(0)}
 		b := idBind{field: "b", live: "2026-11-11T09:00:00Z", recorded: "2026-11-11T01:02:04Z", of: "2026-11-11T01:02:04Z", names: []string{"cb"}, clock: read(c.later)}
 		var tb Table

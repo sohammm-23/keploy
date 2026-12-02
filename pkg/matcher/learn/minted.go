@@ -238,6 +238,36 @@ func (dc *decider) mintedUses(out []Decision, fields []string) ([]Decision, []st
 			resFields = append(resFields, path)
 			continue
 		}
+		if len(group) == 1 && group[0].At.Word == -1 && group[0].Outcome == OutcomeFresh && group[0].Format != "" &&
+			slices.ContainsFunc(ms, func(m mintedValue) bool { return m.shownIn(rec.Value) }) {
+			// A whole auto-minted id (such as a bare v4 UUID) that appears
+			// inside a prefixed minted field in the same call is split back
+			// into its words here so mintedCopy turns each word into a use of
+			// (or conflict against) the minted field's corresponding word.
+			rw, lw := variables.Words(rec.Value), variables.Words(live.Value)
+			if len(rw) == len(lw) && len(rw) > 0 {
+				expanded := make([]Decision, 0, len(rw))
+				for k := range rw {
+					r, l := rec.Value[rw[k][0]:rw[k][1]], live.Value[lw[k][0]:lw[k][1]]
+					if r == l {
+						continue
+					}
+					wAt := at
+					wAt.Steps = nil
+					wAt.Word = k
+					expanded = append(expanded, Decision{
+						At:            wAt,
+						Recorded:      r,
+						Full:          l,
+						Outcome:       OutcomeFresh,
+						AnsweredAfter: group[0].AnsweredAfter,
+					})
+				}
+				if len(expanded) > 0 {
+					group = expanded
+				}
+			}
+		}
 		var texts []string // copyTexts, read at the first word that asks
 		for _, d := range group {
 			if d.Outcome == OutcomeFresh {

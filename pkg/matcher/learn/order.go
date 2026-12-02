@@ -486,6 +486,9 @@ func (dc *decider) text(path string, bare variables.Address, rec, live string, r
 	if d, ok := dc.oneToken(path, bare, rec, live, rd); ok {
 		return []Decision{d}, true
 	}
+	if d, ok := dc.oneMintedID(path, bare, rec, live, rd); ok {
+		return []Decision{d}, true
+	}
 	if d, ok := dc.wholeCopy(path, bare, rec, live, rd); ok {
 		return []Decision{d}, true
 	}
@@ -663,6 +666,137 @@ func (dc *decider) oneToken(path string, bare variables.Address, rec, live strin
 		return Decision{}, false
 	}
 	return d, true
+}
+
+// oneMintedID decides a field whose whole value in both runs is a canonical
+// RFC 4122 version-4 UUID that changed across both high-entropy words
+// (word 0, 32-bit, and word 4, 48-bit). A v4 UUID is minted whole by the
+// application rather than assembled from independent 16-bit words; deciding
+// it whole avoids splitting it into five word variables whose 4-hex middle
+// groups collide by chance across other UUIDs in the recording set.
+//
+// Fail-closed guards:
+//   - Any instant reading (such as time-ordered UUID v1/v7) or decode step
+//     leaves the field to its existing path.
+//   - Whole-UUID provenance runs first: a whole copy in scope binds whole
+//     (when boundWhole holds); a whole copy from another scope, conflict,
+//     unknown, or unread recording is refused fail-closed.
+//   - When no earlier place explains the whole UUID (OutcomeFresh), no
+//     earlier place (dc.ps or dc.outside()) may hold either high-entropy
+//     word (word 0 or word 4) in R or F, and no earlier place may hold any
+//     of the three 4-hex words as a standalone whole token in both runs (or
+//     as a test given); otherwise this falls back to word-by-word so any
+//     partial copy or conflict is preserved.
+//   - On an accepted whole fresh bind, Format is set to
+//     models.VariableFormatUUID4 so replay verifies RFC 4122 v4 UUID shape
+//     and freshness, and the decision line explicitly states
+//     "whole UUID bound at first appearance <mock> <path>".
+func (dc *decider) oneMintedID(path string, bare variables.Address, rec, live string, rd textReading) (Decision, bool) {
+	if len(rd.Instants) > 0 || len(bare.Steps) > 0 || rec == live {
+		return Decision{}, false
+	}
+	if !models.IsUUIDv4(rec) || !models.IsUUIDv4(live) {
+		return Decision{}, false
+	}
+	if rec[0:8] == live[0:8] || rec[24:36] == live[24:36] {
+		return Decision{}, false
+	}
+	whole := readWord{At: bare, Rec: rec, Live: live, Tokens: []wholeToken{{Kind: tokenID, Rec: rec, Live: live}}}
+	shown := slices.ContainsFunc(dc.ps, func(p evPlace) bool { return tokenShown(placedFor(p, rec), whole) })
+	var inText []evPlace
+	if !shown {
+		inText = dc.shownInText(rec, live)
+		shown = len(inText) > 0
+	}
+	d := dc.word(path, bare, rec, live, rec, whole, false, nil)
+	if d.Outcome == OutcomeRefused {
+		return d, true
+	}
+	if d.Outcome == OutcomeValue {
+		if !dc.boundWhole(d, rec, live) {
+			return Decision{}, false
+		}
+		return d, true
+	}
+	if d.Outcome != OutcomeFresh {
+		return Decision{}, false
+	}
+	if len(inText) > 0 {
+		own := slices.DeleteFunc(inText, func(p evPlace) bool { return !dc.allScope && p.otherTest })
+		if len(own) == 0 {
+			return Decision{}, false
+		}
+		d = dc.bound(path, bare, -1, changedInstant{r: rec, l: live, rec: rec}, own, ", the earliest place before the call that shows it whole in both runs")
+		if !dc.boundWhole(d, rec, live) {
+			return Decision{}, false
+		}
+		return d, true
+	}
+	// Fresh whole UUID: verify no earlier place holds either high-entropy
+	// word (32-bit word 0 or 48-bit word 4) in R or F.
+	oh := dc.held()
+	for _, pair := range [2][2]string{{rec[0:8], live[0:8]}, {rec[24:36], live[24:36]}} {
+		r, l := pair[0], pair[1]
+		if slices.ContainsFunc(dc.ps, func(p evPlace) bool {
+			return evHolds(p.t.rec, r) || evHolds(p.t.live, l) ||
+				evHolds(p.t.rec, l) || evHolds(p.t.live, r) ||
+				slices.ContainsFunc(p.t.views, func(v *readerText) bool { return evHolds(v, l) || evHolds(v, r) })
+		}) {
+			return Decision{}, false
+		}
+		if len(oh.holding(r)) > 0 || len(oh.holding(l)) > 0 {
+			return Decision{}, false
+		}
+	}
+	// Verify no earlier place holds any of the three 4-hex middle words as a
+	// standalone whole id token (or as a test given).
+	gs := dc.outside().words
+	for _, pair := range [3][2]string{{rec[9:13], live[9:13]}, {rec[14:18], live[14:18]}, {rec[19:23], live[19:23]}} {
+		r, l := pair[0], pair[1]
+		if r == l {
+			continue
+		}
+		if slices.ContainsFunc(dc.ps, func(p evPlace) bool {
+			if p.gave && (evHolds(p.t.rec, r) || evHolds(p.t.live, l)) {
+				return true
+			}
+			rWhole, rOk := p.t.rec.holdsToken(tokenID, r)
+			lWhole, lOk := p.t.live.holdsToken(tokenID, l)
+			if !rOk || !lOk {
+				return true
+			}
+			if rWhole && (!p.same() || p.state != stateBefore) {
+				return true
+			}
+			if lWhole && (!p.same() || p.state != stateBefore) {
+				return true
+			}
+			if rWhole && slices.ContainsFunc(p.t.views, func(v *readerText) bool { h, ok := v.holdsToken(tokenID, l); return h || !ok }) {
+				return true
+			}
+			return false
+		}) {
+			return Decision{}, false
+		}
+		inR, inF := oh.holding(r), oh.holding(l)
+		for j := range inR {
+			if gs[j].holdsWholeID(r) {
+				return Decision{}, false
+			}
+		}
+		for j := range inF {
+			if gs[j].holdsWholeID(l) {
+				return Decision{}, false
+			}
+		}
+	}
+	place := dc.in.Mock + " " + path
+	rule := "whole UUID bound at first appearance " + place + ": RFC 4122 v4 UUID made anew each run, and no earlier place holds it or its high-entropy words; a replay checks it is a fresh v4 UUID" + answeredAt(d.Echo, rec)
+	out := dc.learned(path, bare, -1, rec, live, OutcomeFresh, rule, nil)
+	out.Echo = d.Echo
+	out.AnsweredAfter = d.AnsweredAfter
+	out.Format = models.VariableFormatUUID4
+	return out, true
 }
 
 // boundWhole reports whether d binds the token rec (live in round F) whole

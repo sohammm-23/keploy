@@ -185,6 +185,10 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 	own := openTestOwner(mockDb, perTest)
 	ctx = context.WithValue(context.WithValue(ctx, ownedKey{}, own), storeKey{}, mockDb)
 
+	var deferredHit *varHit
+	var deferredHits []*varHit
+	var deferredCommit func()
+	var deferredAnswered *answeredSequence
 	if withVars, _ := splitVariableMocks(append(vars[0][:len(vars[0]):len(vars[0])], vars[1]...)); len(withVars) > 0 {
 		// A recording that fits the call but whose variables do not hold
 		// leaves the call to the strict pass alone, as exactOnly does after a
@@ -195,22 +199,30 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 			return nil, false, err
 		}
 		if len(hits) > 0 {
+			hits = preferBoundHits(hits)
 			hit, commitCursor, answered := h.pickHit(hits, own, mockDb, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
 			if answered != nil {
-				return nil, false, nil
+				if !allNewBindOnly(hits) {
+					return nil, false, nil
+				}
+				deferredHits, deferredAnswered = hits, answered
+			} else if hit.newBindOnly() {
+				// Defer new-bind-only wildcards until exact keyed candidates are checked.
+				deferredHit, deferredHits, deferredCommit = hit, hits, commitCursor
+			} else {
+				// The keyed read read no pool: the debug line of a bind reads
+				// the store's (storePlaces).
+				served, problem, retry, err := h.serveVariables(ctx, hit, mockDb, func() redactedPlaces {
+					return storePlaces(mockDb, hit.mock, input.url.EscapedPath())
+				})
+				if err != nil || retry || problem != nil {
+					return nil, retry, err
+				}
+				if commitCursor != nil {
+					commitCursor()
+				}
+				return served, false, nil
 			}
-			// The keyed read read no pool: the debug line of a bind reads
-			// the store's (storePlaces).
-			served, problem, retry, err := h.serveVariables(ctx, hit, mockDb, func() redactedPlaces {
-				return storePlaces(mockDb, hit.mock, input.url.EscapedPath())
-			})
-			if err != nil || retry || problem != nil {
-				return nil, retry, err
-			}
-			if commitCursor != nil {
-				commitCursor()
-			}
-			return served, false, nil
 		}
 	}
 
@@ -239,7 +251,28 @@ func (h *HTTP) keyedStrictRead(ctx context.Context, input *req, mockDb integrati
 			fits = append(fits, ordered...)
 		}
 	}
+	if deferredHit != nil || deferredAnswered != nil {
+		fits = sameOrHigherTierFits(fits, deferredHit, deferredHits, own)
+	}
 	if len(fits) == 0 {
+		if deferredHit != nil {
+			if h.exhaustedExactMatch(ctx, input, live, deferredHit, deferredHits, own, mockDb, n) != nil {
+				return nil, false, nil
+			}
+			served, problem, retry, err := h.serveVariables(ctx, deferredHit, mockDb, func() redactedPlaces {
+				return storePlaces(mockDb, deferredHit.mock, input.url.EscapedPath())
+			})
+			if err != nil || retry || problem != nil {
+				return nil, retry, err
+			}
+			if deferredCommit != nil {
+				deferredCommit()
+			}
+			return served, false, nil
+		}
+		if deferredAnswered != nil {
+			return nil, false, nil
+		}
 		return nil, false, nil
 	}
 	// When answered != nil, strictServeFits returns (nil, answered, false, nil),

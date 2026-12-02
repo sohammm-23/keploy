@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
@@ -83,6 +84,9 @@ type varDecl struct {
 	// not hold the variable's value there (models.MockVariable.ByForm). Read
 	// at a use alone, never at the bind.
 	byForm map[string]models.ClockOffset
+	// format: required format on an auto-learned freshly minted bind
+	// (models.MockVariable.Format, e.g. models.VariableFormatUUID4).
+	format string
 }
 
 // requestPlaces is the variable's bind place (first) and uses.
@@ -165,7 +169,7 @@ func readDecls(m *models.Mock) ([]varDecl, string) {
 			// calls alone: unchecked here, it would pass as any value.
 			return nil, fmt.Sprintf("variable %s is declared minted by keploy.yml's rule %s, and keploy checks a minted value on MongoDB calls only: it cannot check this HTTP call's", name, mv.Minted.Rule)
 		}
-		d := varDecl{name: name, recorded: mv.Recorded, echo: mv.Echo, clock: mv.Clock, byForm: mv.ByForm}
+		d := varDecl{name: name, recorded: mv.Recorded, echo: mv.Echo, clock: mv.Clock, byForm: mv.ByForm, format: mv.Format}
 		if mv.Bind != "" {
 			p, why := parse(name, "bind", mv.Bind, false)
 			if why != "" {
@@ -623,6 +627,65 @@ type varHit struct {
 	// saw is every binding of table the check read, by name, with its value:
 	// a bind refused over one of them is no race (serveVariablesBy).
 	saw map[string]string
+	// sawBound is true when this hit verified at least one variable that was
+	// already bound in table (a Use or re-bind of an existing variable).
+	sawBound bool
+}
+
+// newBindOnly reports whether h checked no already-bound variable in the
+// scope and matched only by binding one or more new request-side variables
+// (or request-side echoes). An answer-only variable mock (e.g.
+// AnsweredAsRecorded, whose local entries have Place == "") is not
+// newBindOnly and must not be deferred behind exact mocks.
+func (h *varHit) newBindOnly() bool {
+	if h == nil || h.sawBound {
+		return false
+	}
+	if len(h.binds) > 0 {
+		return true
+	}
+	for _, b := range h.local {
+		if b.Place != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// preferBoundHits drops new-bind-only hits when at least one hit checked an
+// already-bound variable (or binds no new request-side variable), so a bound
+// Use always beats an earlier new-bind wildcard.
+func preferBoundHits(hits []*varHit) []*varHit {
+	hasBound := false
+	for _, hit := range hits {
+		if !hit.newBindOnly() {
+			hasBound = true
+			break
+		}
+	}
+	if !hasBound {
+		return hits
+	}
+	out := make([]*varHit, 0, len(hits))
+	for _, hit := range hits {
+		if !hit.newBindOnly() {
+			out = append(out, hit)
+		}
+	}
+	return out
+}
+
+// allNewBindOnly reports whether every hit in hits is newBindOnly.
+func allNewBindOnly(hits []*varHit) bool {
+	if len(hits) == 0 {
+		return false
+	}
+	for _, hit := range hits {
+		if !hit.newBindOnly() {
+			return false
+		}
+	}
+	return true
 }
 
 // varScope is the scopes a call's variables are checked in, each read before
@@ -958,7 +1021,23 @@ func (h *HTTP) fitVariables(ctx context.Context, input *req, live reqView, m *mo
 	if table == nil {
 		return nil, &varProblem{mock: m.Name, why: "this keploy's mock store keeps no variables, so it cannot follow them", next: "run the keploy agent of this keploy version"}
 	}
-	return holdVariables(m, decls, liveAt, table, user.timeForm, refuse)
+	var declaredClocks map[string]bool
+	if rules.sources != nil {
+		for _, s := range rules.sources(m.Name) {
+			if s.Kind != models.DeclaredSourceClock {
+				continue
+			}
+			if raw, ok := learn.VarPlace(learn.Leaf{Path: s.Field}, jsonBody); ok {
+				if place, err := variables.Parse(raw); err == nil {
+					if declaredClocks == nil {
+						declaredClocks = map[string]bool{}
+					}
+					declaredClocks[place.String()] = true
+				}
+			}
+		}
+	}
+	return holdVariables(m, decls, liveAt, table, user.timeForm, declaredClocks, refuse)
 }
 
 // typeChanged is the evidence of a call that sent actual, a value of another
@@ -979,10 +1058,11 @@ func typeChanged(mock, name string, vp varPlace, expected, actual string) *varPr
 // (liveAt holds the call's values at m's places): it returns the hit and what
 // it binds, or the evidence why they do not hold, or neither when the call is
 // another test's.
-func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
+func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, table *variables.Table, timeForm bool, declaredClocks map[string]bool, refuse func(string) (*varHit, *varProblem)) (*varHit, *varProblem) {
 	// 2. The variables hold.
 	hit := &varHit{mock: m, decls: decls, local: map[string]variables.Binding{}, saw: map[string]string{}}
 	taken := map[string]variables.Binding{} // this call's new bindings, by name
+	var takenOrder []variables.Binding
 	runOf := wordRunsOf(m, decls, liveAt)
 	for _, d := range decls {
 		places := d.requestPlaces()
@@ -994,11 +1074,20 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 			if p := holdsAt(m.Name, d, places, v.value, m.Name, d.bind.raw, "", liveAt, timeForm); p != nil {
 				return nil, p
 			}
-			hit.local[d.name] = variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw}
+			b := variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Format: d.format, Call: d.format != ""}
+			if d.format != "" {
+				if why, with := table.MintedWhy(b, takenOrder); why != "" {
+					return nil, mintedFormatProblem(m.Name, d, v.value, with)
+				}
+				takenOrder = append(takenOrder, b)
+				hit.binds = append(hit.binds, b)
+			}
+			hit.local[d.name] = b
 			continue
 		}
 		if bound, ok := table.Lookup(d.name); ok {
 			hit.saw[bound.Name] = bound.Value
+			hit.sawBound = true
 			if !variables.SameValue(bound.Recorded, d.recorded, false) {
 				if bound.Given && !models.IsGivenVariable(d.name) {
 					// A template key holds one recorded value for the whole
@@ -1080,15 +1169,26 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		for _, b := range taken {
 			others = append(others, b)
 		}
+		clock := d.clock
+		if len(clock) == 0 && declaredClocks[d.bind.place.String()] {
+			clock = []models.ClockRead{{Res: time.Second}}
+		}
 		for _, b := range others {
-			if variables.TwoValues(b, runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Clock: d.clock})) {
+			if variables.TwoValues(b, runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Clock: clock})) {
 				return nil, (&varProblem{
 					mock: m.Name, name: d.name, place: d.bind.raw, expected: "a value other than variable " + b.Name + "'s", actual: v.value,
 					next: fmt.Sprintf("the application sent %s's value where it sent %s's when the test was recorded: fix the application, or re-record the test if that is intended", b.Name, d.name),
 				}).say("this call binds variable %s at %s to %q, which is variable %s's value in this test (bound at %s %s); they were two values when the test was recorded", d.name, d.bind.raw, said{v.value, d.bind.place}, b.Name, b.Mock, b.Place).boundAt(b.Mock)
 			}
 		}
-		taken[d.name] = runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: d.clock})
+		b := runOf[d.name].On(variables.Binding{Name: d.name, Value: v.value, Recorded: d.recorded, Mock: m.Name, Place: d.bind.raw, Clock: clock, Format: d.format})
+		if d.format != "" {
+			if why, with := table.MintedWhy(b, takenOrder); why != "" {
+				return nil, mintedFormatProblem(m.Name, d, v.value, with)
+			}
+		}
+		taken[d.name] = b
+		takenOrder = append(takenOrder, b)
 	}
 	for _, d := range decls {
 		if b, ok := taken[d.name]; ok {
@@ -1096,6 +1196,33 @@ func holdVariables(m *models.Mock, decls []varDecl, liveAt map[string]held, tabl
 		}
 	}
 	return hit, nil
+}
+
+// mintedFormatProblem builds a secret-safe varProblem when an auto-learned
+// freshly minted variable (Format != "") fails replay shape or freshness checks.
+func mintedFormatProblem(mock string, d varDecl, live string, with variables.Binding) *varProblem {
+	p := &varProblem{
+		mock:     mock,
+		name:     d.name,
+		place:    d.bind.raw,
+		kind:     models.DiffKindVariable,
+		expected: "a fresh " + d.format + " value",
+		actual:   live,
+		next:     fmt.Sprintf("the application sent an invalid or reused %s value at %s: fix the application, or re-record the test if this value is no longer freshly minted", d.format, d.bind.raw),
+	}
+	if with.Mock != "" {
+		p.boundAt(with.Mock)
+	}
+	if live == d.recorded {
+		return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends the value it was recorded with there, %q", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place})
+	}
+	if with.Mock != "" {
+		return p.say("minted value reused: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, the value variable %s was bound to earlier in this run, at %s of %s", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place}, with.Name, with.Place, with.Mock)
+	}
+	if d.format == models.VariableFormatUUID4 {
+		return p.say("minted value of another shape: variable %s bound as a fresh %s at %s of %s, and this call sends %q there, which is not an RFC 4122 v4 UUID", d.name, d.format, d.bind.raw, mock, said{live, d.bind.place})
+	}
+	return p.say("minted value of another shape: variable %s bound as a fresh %s at %s of %s, whose format %q keploy cannot check", d.name, d.format, d.bind.raw, mock, d.format)
 }
 
 // wordRunsOf is, by name, the value span (variables.WordRuns) of each
@@ -1329,7 +1456,14 @@ func (h *HTTP) variableStage(ctx context.Context, input *req, mockDb integration
 		return varStage{}, err
 	}
 	if len(hits) > 0 {
+		hits = preferBoundHits(hits)
 		hit, commitCursor, answered := h.pickHit(hits, ownedBy(ctx), mockDb, statefulMocks, h.variableMember(ctx, input, scope, headerNoise, userBodyNoise, urlNoise))
+		if answered == nil && hit.newBindOnly() || answered != nil && allNewBindOnly(hits) {
+			stage, handled, err := h.exactBeforeNewBind(ctx, input, pool, rest, hit, hits, mockDb, headerNoise, userBodyNoise, urlNoise, statefulMocks)
+			if err != nil || handled {
+				return stage, err
+			}
+		}
 		if answered != nil {
 			return varStage{diag: &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(pool), pool: pool, answered: answered}}, nil
 		}
@@ -1982,6 +2116,108 @@ func routePathPlaces(request *http.Request, closest *models.Mock, pool []*models
 
 // exactOnly answers a call whose variables did not hold in the recording it
 // fit, with a recording of this very call (a mock without variables), if one
+// sameOrHigherTierFits filters exact fits to those allowed to preempt a
+// deferred new-bind-only hit: when the deferred hit is owned by the open test
+// (per-test tier), only exact fits also owned by the open test preempt it so a
+// reusable session-pool recording never steals the open test's own call.
+func sameOrHigherTierFits(fits []*models.Mock, hit *varHit, hits []*varHit, own func(*models.Mock) bool) []*models.Mock {
+	if own == nil {
+		return fits
+	}
+	hitOwned := hit != nil && own(hit.mock)
+	if !hitOwned && hit == nil {
+		for _, h := range hits {
+			if own(h.mock) {
+				hitOwned = true
+				break
+			}
+		}
+	}
+	if !hitOwned {
+		return fits
+	}
+	var out []*models.Mock
+	for _, m := range fits {
+		if own(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// exactBeforeNewBind checks whether an exact (non-variable) recording in rest
+// fits input before a new-bind-only wildcard hit is allowed to bind and claim
+// the call. When an exact recording of the same or higher tier fits—including
+// when its sequence is already exhausted—handled is true so the new-bind
+// wildcard never steals an exact call.
+func (h *HTTP) exactBeforeNewBind(ctx context.Context, input *req, pool, rest []*models.Mock, hit *varHit, hits []*varHit, mockDb integrations.MockMemDb, headerNoise, userBodyNoise map[string][]string, urlNoise []string, statefulMocks bool) (varStage, bool, error) {
+	n := h.newStrictNoise(headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+	live := liveDestination(ctx, input)
+	own := ownedBy(ctx)
+	var fits []*models.Mock
+	if len(rest) > 0 {
+		var err error
+		fits, err = strictFits(ctx, input, live, rest, n, h.verifying())
+		if err != nil {
+			return varStage{}, false, err
+		}
+		fits = sameOrHigherTierFits(fits, hit, hits, own)
+	}
+	if len(fits) == 0 {
+		if answered := h.exhaustedExactMatch(ctx, input, live, hit, hits, own, mockDb, n); answered != nil {
+			return varStage{diag: &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(pool), pool: pool, answered: answered}}, true, nil
+		}
+		return varStage{}, false, nil
+	}
+	served, answered, retry, err := h.strictServeFits(ctx, input, live, fits, own, mockDb, n, statefulMocks)
+	if err != nil {
+		return varStage{}, false, err
+	}
+	if retry {
+		return varStage{retry: true}, true, nil
+	}
+	if answered != nil {
+		return varStage{diag: &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(pool), pool: pool, answered: answered}}, true, nil
+	}
+	if served != nil {
+		return varStage{served: served}, true, nil
+	}
+	return varStage{}, false, nil
+}
+
+// exhaustedExactMatch reports whether the store's staged recordings hold an
+// already-spent exact (non-variable) recording of the same or higher tier that
+// fits input. When non-nil, a new-bind-only wildcard must not steal the call
+// after its exact recording was exhausted.
+func (h *HTTP) exhaustedExactMatch(ctx context.Context, input *req, live destination, hit *varHit, hits []*varHit, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise) *answeredSequence {
+	sr, ok := mockDb.(integrations.StagedReader)
+	if !ok {
+		return nil
+	}
+	var exact []*models.Mock
+	for _, m := range sr.StagedMocks() {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) {
+			continue
+		}
+		if m.TestModeInfo.Lifetime == models.LifetimePerTest && own != nil && !own(m) {
+			continue
+		}
+		if len(strictDiff(ctx, input, live, m, n)) == 0 {
+			exact = append(exact, m)
+		}
+	}
+	exact = sameOrHigherTierFits(exact, hit, hits, own)
+	if len(exact) == 0 {
+		return nil
+	}
+	last := exact[len(exact)-1]
+	test := ""
+	if sv, ok := integrations.SequenceViewOf(mockDb); ok {
+		test = sv.Test
+	}
+	return &answeredSequence{test: test, last: last.Name, held: len(exact), lastMock: last}
+}
+
 // is in the pool: the strict comparison every other mock is matched with
 // (strictServe, row S1). No lenient pass runs. retry is true when another
 // connection took the mock first.

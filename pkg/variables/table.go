@@ -277,7 +277,7 @@ func (t *Table) mintedOf(from *Table) map[string]Binding {
 // bound at a minted place before: to from's, the table whose run's t
 // reads, else to t's. t is locked (lock), with from.
 func (t *Table) keepMinted(from *Table, b Binding) {
-	if b.Minted == nil {
+	if !isMintedBinding(b) {
 		return
 	}
 	keep := t
@@ -306,7 +306,7 @@ func (t *Table) keepMinted(from *Table, b Binding) {
 // alone (Binding.Call), which reads no name. A nil table checks b beside
 // earlier alone.
 func (t *Table) MintedWhy(b Binding, earlier []Binding) (why string, with Binding) {
-	if b.Minted == nil {
+	if !isMintedBinding(b) {
 		return "", Binding{}
 	}
 	var minted map[string]Binding
@@ -501,14 +501,14 @@ func (t *Table) BindAll(gen uint64, bs []Binding) (bad, with Binding, stale, ok 
 // alone (Binding.Call) beside a test's variable there: one value at one
 // place is no reuse.
 func mintedBeside(minted map[string]Binding, b Binding, earlier []Binding) (with Binding, bad bool) {
-	if b.Minted == nil {
+	if !isMintedBinding(b) {
 		return Binding{}, false
 	}
 	if had, ok := minted[b.Value]; ok {
 		return had, true
 	}
 	for _, e := range earlier {
-		if e.Minted == nil || e.Value != b.Value || e.Name == b.Name {
+		if !isMintedBinding(e) || e.Value != b.Value || e.Name == b.Name {
 			continue
 		}
 		if (e.Call || b.Call) && e.Mock == b.Mock && e.Place == b.Place {
@@ -575,8 +575,18 @@ func collides(inForce map[string]Binding, beside []Binding, b Binding, earlier [
 // it, but inside a span. A word binding beside a binding of a value whole is
 // checked as two values whole, and with the switch off every pair is (main's
 // word by word check).
+// isClockBinding reports whether b is a clock-kind binding (marked with Clock
+// reads from learning or a keploy.yml clock rule, or bound from a test-process
+// patched-clock read via ClockForm). Under the founder's time rule (type +
+// format only), two clock-kind values sharing a live value must never be read
+// as binding collision evidence, whatever their recorded gap, because faster
+// mocked replay compresses timing gaps.
+func isClockBinding(b Binding) bool {
+	return len(b.Clock) > 0 || b.ClockForm != ""
+}
+
 func TwoValues(held, b Binding) bool {
-	if held.Given || held.Name == b.Name || held.Value != b.Value || held.Recorded == b.Recorded || models.ReadInOneSecond(held.Clock, b.Clock) {
+	if held.Given || held.Name == b.Name || held.Value != b.Value || held.Recorded == b.Recorded || (isClockBinding(held) && isClockBinding(b)) {
 		return false
 	}
 	if held.WordRun != "" && b.WordRun != "" && provenswitch.On() {
