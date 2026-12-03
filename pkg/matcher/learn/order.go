@@ -1868,6 +1868,20 @@ func heldWhere(hs []instantHold, keep func(instantHold) bool) []evPlace {
 	return out
 }
 
+// holdsLiveOrUnknown reports whether any hold in hs holds round F's moment,
+// or leaves its round-F state unknown or unstated after round F gave it before
+// the call so keploy cannot rule out round F's moment standing there (fail
+// closed).
+func holdsLiveOrUnknown(hs []instantHold) bool {
+	for _, h := range hs {
+		p := h.p
+		if h.hl || p.state == stateUnknown || p.fUnstated && p.fGave {
+			return true
+		}
+	}
+	return false
+}
+
 // changedInstant is one changed instant: its text in each run, its typed
 // reading for the window, its moments (nil for a number that does not
 // parse: matched by its exact text alone, byText).
@@ -3101,7 +3115,8 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		// below refuses an offset the window holds, or a server test's span
 		// from its begin holds a plain read: learning read the value as the
 		// application's clock, which the time default settles where no
-		// earlier place holds it (heldRead at the no-clock-read refusal).
+		// earlier place holds round F's moment or has an unknown/unstated
+		// round-F state (heldRead at the no-clock-read refusal).
 		if cutWhy != "" {
 			provedClock = true
 		}
@@ -3275,7 +3290,7 @@ func (dc *decider) instantLearned(path string, at variables.Address, n int, c *c
 		why += "; " + strings.Join(inOtherForm, ", ") + " held the moment only in another form, which no variable holds as this text"
 	}
 	d := dc.refuse(path, at, n, r, l, RefusalNoClockRead, why, append(append(outside, heldAt...), inOtherForm...), dc.fieldNoise(path), Edit{Kind: EditReRecord})
-	if provedClock && len(hs) == 0 {
+	if provedClock && !holdsLiveOrUnknown(hs) {
 		return dc.heldRead(d)
 	}
 	return d

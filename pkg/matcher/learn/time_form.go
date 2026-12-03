@@ -116,7 +116,9 @@ func atKey(path string, declared bool) bool {
 }
 
 // heldRead is d, a refusal of a value learning read as the application's
-// clock (see above), marked so for timeDefault.
+// clock (see above; for no-clock-read, with no earlier place holding round F's
+// moment or leaving its round-F state unknown or unstated), marked so for
+// timeDefault.
 func (dc *decider) heldRead(d Decision) Decision {
 	dc.readClock = true
 	return d

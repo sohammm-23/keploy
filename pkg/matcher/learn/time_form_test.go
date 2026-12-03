@@ -866,8 +866,9 @@ func TestAPlaceCarriesTheOffsetReadItsCallLearned(t *testing.T) {
 // offsetGuard, a fine look-back/TTL refused by clockInWindow, or a plain
 // read since server-test begin) stays RefusalNoClockRead under strict times
 // (TimeForm: false) and settles by form under the default (TimeForm: true)
-// ONLY when no earlier place holds the moment (len(hs) == 0), the leaf is
-// not a key, and an epoch lies within epochNear.
+// ONLY when no earlier place holds round F's moment or leaves its round-F
+// state unknown or unstated, the leaf is not a key, and an epoch lies within
+// epochNear.
 func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 	rBase := time.Date(2026, 11, 28, 10, 0, 10, 0, time.UTC)
 	fBase := time.Date(2026, 11, 28, 11, 0, 20, 0, time.UTC)
@@ -973,15 +974,24 @@ func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 	inServer.Drifts.clientTests = false
 	tStrictThenDefault(t, "plain read since server-test begin", inServer, RefusalNoClockRead, true, "number 9999999999999")
 
-	// 5. Negative guards: ALL must stay RefusalNoClockRead under TimeForm: true.
-	// 5a. len(hs) > 0 with 4+ earlier places past maxLinePlaces.
+	// 4b. Recorded-only holds (hr=true, hl=false) even past maxLinePlaces
+	// settle under TimeForm: true when round F's value there is known to be
+	// another.
 	rec30 := sec(rBase.Add(900 * time.Millisecond).Add(30 * 24 * time.Hour).Truncate(time.Second))
-	var manyEarlier []Earlier
+	live30 := sec(fBase.Add(50 * time.Millisecond).Add(30 * 24 * time.Hour).Truncate(time.Second))
+	var manyRecOnly []Earlier
 	for i := 1; i <= maxLinePlaces+2; i++ {
 		e := iSent("mock-"+strconv.Itoa(i), rBase.Add(time.Duration(i)*10*time.Millisecond), "body.other", Number, rec30, "170000000"+strconv.Itoa(i))
-		manyEarlier = append(manyEarlier, e)
+		manyRecOnly = append(manyRecOnly, e)
 	}
-	tStrictThenDefault(t, "proven clock but 4+ earlier places hold rec (len(hs) > 0)", ttl30d(expPath, 30*24*time.Hour, manyEarlier), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "proven clock with 4+ earlier places holding rec only (hl=false)", ttl30d(expPath, 30*24*time.Hour, manyRecOnly), RefusalNoClockRead, true, "number 9999999999")
+
+	// 5. Negative guards: ALL must stay RefusalNoClockRead under TimeForm: true.
+	// 5a. Hold of round F's moment past maxLinePlaces must still refuse even
+	// when earlier holds in hs hold rec only.
+	pastLimit := append(append([]Earlier(nil), manyRecOnly[:maxLinePlaces+1]...), iSent("mock-live-past", rBase.Add(-time.Second), "body.other", Number, rec30, live30))
+	pastLimit[len(pastLimit)-1].Own, pastLimit[len(pastLimit)-1].Run = false, true
+	tStrictThenDefault(t, "proven clock with round F hold past maxLinePlaces", ttl30d(expPath, 30*24*time.Hour, pastLimit), RefusalNoClockRead, false, "")
 
 	// 5b. clockCarriedWhy: earlier other-test call sent the same TTL moment.
 	rCarryTo, fCarryTo := rBase.Add(50*time.Millisecond), fBase.Add(50*time.Millisecond)
@@ -1029,4 +1039,97 @@ func TestTheTimeDefaultSettlesProvenNoClockReadAndKeepsGuards(t *testing.T) {
 	inAfter := iCall("body.createdAt", Number, iEpochMs(rBase.Add(9*time.Second)), iEpochMs(fBase.Add(40*time.Second)), rSTo, fSTo, wServer, nil, nil)
 	inAfter.Drifts.clientTests = false
 	tStrictThenDefault(t, "server-test value after its call, offsets not shared", inAfter, RefusalNoClockRead, false, "")
+}
+
+// A step-5 proven clock+offset read refused as no-clock-read (for example a
+// 30s lease expiry written as millisecond epoch $numberLong, refused by
+// clockInWindow's fine-unit cut) settles by form under the time default even
+// when earlier places held the recorded moment only (hr=true, hl=false),
+// provided no hold holds round F's moment or leaves its round-F state unknown
+// or unstated. Strict times (TimeForm: false), carried values held in both
+// runs, unknown/unstated round-F holds, unproved offsets, and key fields all
+// stay refused.
+func TestTheTimeDefaultSettlesLeaseOffsetWithRecordedOnlyHold(t *testing.T) {
+	const (
+		leasePath = "body.docs.msgs.0.u.$set.until.$numberLong"
+		msForm    = "number 9999999999999"
+		ttl       = 30 * time.Second
+	)
+	rBase := time.Date(2026, 12, 2, 5, 52, 52, 750e6, time.UTC)
+	fBase := rBase.Add(FullRoundLead + 75*time.Second)
+	rRead, fRead := rBase.Add(5*time.Millisecond), fBase.Add(5*time.Millisecond)
+	rTo, fTo := rBase.Add(20*time.Millisecond), fBase.Add(20*time.Millisecond)
+	recUntil := iEpochMs(rRead.Add(ttl))
+	liveUntil := iEpochMs(fRead.Add(ttl))
+	w := (&Window{
+		Rec: Span{From: rBase, To: rTo, Began: rBase.Add(-5 * time.Second)},
+		F:   Span{From: fBase, To: fTo, Began: fBase.Add(-5 * time.Second)},
+	}).ComparesOffsets()
+
+	leaseCall := func(path, rec, live string, earlier []Earlier, raw []Raw) Input {
+		in := iCall(path, Number, rec, live, rTo, fTo, w, earlier, raw)
+		in.Drifts.clientTests = true
+		return in
+	}
+	rawReq := func(name string, at time.Time, val string, served bool) Raw {
+		r := RawOf(&models.Mock{Name: name, Kind: models.PostgresV3, Spec: models.MockSpec{
+			ReqTimestampMock: at,
+			ResTimestampMock: at.Add(time.Millisecond),
+			PostgresV3: &models.PostgresV3Spec{Type: models.PostgresV3TypeQuery, Query: &models.PostgresV3QuerySpec{
+				SQLNormalized: "UPDATE leases SET until = " + val,
+				Response:      &models.PostgresV3Response{CommandComplete: "UPDATE 1"},
+			}},
+		}}, false)
+		if served {
+			r = r.ServedAs(1)
+		}
+		return r
+	}
+
+	// Positive 1: earlier send held the recorded lease expiry only (hr=true,
+	// hl=false) and round F held another value there -> strict refuses
+	// no-clock-read (proving clock + 30s), default settles by ms form.
+	recOnly := iSent("mock-prev", rBase.Add(-time.Second), "body.other.until.$numberLong", Number, recUntil, iEpochMs(fBase.Add(-2*time.Second)))
+	recOnly.Own, recOnly.Run = false, true
+	inRecOnly := leaseCall(leasePath, recUntil, liveUntil, []Earlier{recOnly}, nil)
+	if ds := Decide(inRecOnly); len(ds) != 1 || ds[0].Refusal == nil || ds[0].Refusal.Kind != RefusalNoClockRead || !strings.Contains(ds[0].Refusal.Why, "clock + 30s") {
+		t.Fatalf("lease strict refusal = %s; want no-clock-read proving clock + 30s", oDescribe(ds))
+	}
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with recorded-only hold", inRecOnly, RefusalNoClockRead, true, msForm)
+
+	// Positive 2: unserved Raw holding the recorded expiry only (stateNotBefore,
+	// fUnstated=true, fGave=false) -> round F never gave/sent it before this
+	// call, so default settles by ms form.
+	inUnserved := leaseCall(leasePath, recUntil, liveUntil, nil, []Raw{rawReq("mock-unserved", rBase.Add(-time.Second), recUntil, false)})
+	tStrictThenDefault(t, "lease until = clock + 30s at ms with unserved Raw holding rec only", inUnserved, RefusalNoClockRead, true, msForm)
+
+	// Negative 1: carried value — another test's place holds the moment in BOTH
+	// runs (hr=true, hl=true), even though cutWhy != "" kept clockCarriedWhy
+	// from clearing provedClock -> must stay refused under TimeForm: true.
+	carried := iSent("mock-other", rBase.Add(-time.Second), "body.other.until.$numberLong", Number, recUntil, liveUntil)
+	carried.Own, carried.Run = false, true
+	tStrictThenDefault(t, "lease until = clock + 30s carried from another test in both runs", leaseCall(leasePath, recUntil, liveUntil, []Earlier{carried}, nil), RefusalNoClockRead, false, "")
+
+	// Negative 2: earlier hold with unknown round-F state (same instant as the
+	// call -> stateUnknown) holding rec -> fail closed under TimeForm: true.
+	unknownHold := iSent("mock-unknown", rTo, "body.other.until.$numberLong", Number, recUntil, iEpochMs(fBase.Add(-2*time.Second)))
+	tStrictThenDefault(t, "lease until = clock + 30s with stateUnknown hold", leaseCall(leasePath, recUntil, liveUntil, []Earlier{unknownHold}, nil), RefusalNoClockRead, false, "")
+
+	// Negative 3: earlier Raw served before the call in round F with unstated
+	// F view (fUnstated=true, fGave=true, stateBefore) holding rec -> fail
+	// closed under TimeForm: true.
+	inUnstated := leaseCall(leasePath, recUntil, liveUntil, nil, []Raw{rawReq("mock-unstated", rBase.Add(-time.Second), recUntil, true)})
+	tStrictThenDefault(t, "lease until = clock + 30s with served unstated Raw hold", inUnstated, RefusalNoClockRead, false, "")
+
+	// Negative 4: no clock + offset proof (arbitrary future timestamp: +30s in
+	// rec, +90s in F -> provedClock == false) -> must stay refused with or
+	// without earlier holds.
+	unprovedLive := iEpochMs(fRead.Add(90 * time.Second))
+	tStrictThenDefault(t, "unproved future ms timestamp, no earlier holds", leaseCall(leasePath, recUntil, unprovedLive, nil, nil), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "unproved future ms timestamp, recorded-only hold", leaseCall(leasePath, recUntil, unprovedLive, []Earlier{recOnly}, nil), RefusalNoClockRead, false, "")
+
+	// Negative 5: key fields (_id, url.path) stay refused even with provedClock
+	// and recorded-only hold.
+	tStrictThenDefault(t, "lease offset at _id key with recorded-only hold", leaseCall("body.docs.msgs.0._id", recUntil, liveUntil, []Earlier{recOnly}, nil), RefusalNoClockRead, false, "")
+	tStrictThenDefault(t, "lease offset at url.path key with recorded-only hold", leaseCall("url.path.2", recUntil, liveUntil, []Earlier{recOnly}, nil), RefusalNoClockRead, false, "")
 }
