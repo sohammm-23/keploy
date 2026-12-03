@@ -1011,25 +1011,36 @@ func recordedURL(r *models.HTTPReq) (string, url.Values) {
 
 // pathDiffs compares two paths segment by segment, after keploy.yml's url
 // noise is masked in both (urlPath); a segment the mock learned
-// (url.path.<i>) may differ (segmentMayDiffer).
+// (url.path.<i>) may differ (segmentMayDiffer). When a URLPathRedaction hook
+// is registered and redacts live, the redacted path is also compared against
+// rec.
 func (k strictKnown) pathDiffs(rec, live string) []strictField {
 	if rec == live {
 		return nil
 	}
-	r, l := k.urlPathOf(rec), k.urlPathOf(live)
-	if len(r.segs) == len(l.segs) {
-		same, read := true, k.pathReadings(r)
-		for i := range r.segs {
-			if r.segs[i] != l.segs[i] && !k.segmentMayDiffer(i, r, l, read) {
-				same = false
-				break
-			}
-		}
-		if same {
+	if red, ok := redactedLivePath(live); ok {
+		if red == rec || k.pathsEqual(rec, red) {
 			return nil
 		}
 	}
+	if k.pathsEqual(rec, live) {
+		return nil
+	}
 	return []strictField{field(valueDiff("path", rec, live))}
+}
+
+func (k strictKnown) pathsEqual(rec, live string) bool {
+	r, l := k.urlPathOf(rec), k.urlPathOf(live)
+	if len(r.segs) != len(l.segs) {
+		return false
+	}
+	read := k.pathReadings(r)
+	for i := range r.segs {
+		if r.segs[i] != l.segs[i] && !k.segmentMayDiffer(i, r, l, read) {
+			return false
+		}
+	}
+	return true
 }
 
 // segmentMayDiffer reports whether the path segment at i may differ from its
@@ -1299,7 +1310,7 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		names[name] = true
 	}
 	var out []strictField
-	redactionHook := loadQueryParamRedaction()
+	redactor := loadQueryRedactor(live)
 	for _, name := range sortedNames(names) {
 		if strings.HasPrefix(strings.ToLower(name), "keploy") {
 			continue
@@ -1324,7 +1335,7 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		if sameMembers(maskValues(rv, k.n.url), maskValues(lv, k.n.url)) {
 			continue
 		}
-		if redactionHook != nil && len(rv) == len(lv) && queryMembersMatchWithRedaction(name, rv, lv, k.n.url, redactionHook) {
+		if redactor.active() && len(rv) == len(lv) && queryMembersMatchWithRedaction(name, rv, lv, k.n.url, redactor) {
 			continue
 		}
 		if len(rv) == 1 && len(lv) == 1 && k.learnedAt("url.query."+name, "") {

@@ -324,7 +324,7 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 	}
 	epochReq := epochMock.Spec.HTTPReq
 	epochURL, err := parseRecordedURL(epochReq.URL)
-	if err == nil && string(epochReq.Method) == input.method && epochURL.Path == input.url.Path {
+	if err == nil && string(epochReq.Method) == input.method && samePathOrRedacted(epochURL.Path, input.url.Path) {
 		cands := make([]*models.Mock, 0, len(openMocks)+1)
 		cands = append(cands, openMocks...)
 		cands = append(cands, epochMock)
@@ -336,7 +336,7 @@ func (h *HTTP) openAtStopOutranksAsyncEpoch(input *req, epochMock *models.Mock, 
 			continue
 		}
 		opURL, uerr := parseRecordedURL(op.Spec.HTTPReq.URL)
-		if uerr != nil || opURL.Path != input.url.Path {
+		if uerr != nil || !samePathOrRedacted(opURL.Path, input.url.Path) {
 			continue
 		}
 		if nonKeployQueryEqual(liveQ, queryOf(op.Spec.HTTPReq)) && op.Spec.HTTPReq.Body == string(input.body) {
@@ -397,7 +397,7 @@ func shouldHoldOpenAtStopRearmFrom(input *req, candidates []*models.Mock, header
 			continue
 		}
 		mURL, err := parseRecordedURL(m.Spec.HTTPReq.URL)
-		if err != nil || mURL.Path != input.url.Path {
+		if err != nil || !samePathOrRedacted(mURL.Path, input.url.Path) {
 			continue
 		}
 		if isOpenAtStop(m) {
@@ -1570,6 +1570,10 @@ func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDyna
 	if mockPath == reqPath {
 		return true
 	}
+	redPath, hasRedPath := redactedLivePath(reqPath)
+	if hasRedPath && redPath == mockPath {
+		return true
+	}
 	// URL-path noise (test.globalNoise.url): the only request field keploy
 	// matched by EXACT value with no noise hook — so a non-deterministic path
 	// segment (an id / uuid / timestamp / object key that changes every run,
@@ -1595,7 +1599,11 @@ func (h *HTTP) MatchURLPath(mockURL, reqPath string, urlNoise []string, autoDyna
 	// anchoring (see TestMatchURLPath_NumericIDScoping).
 	if len(urlNoise) > 0 {
 		noiseRes := compileURLNoise(h.Logger, urlNoise)
-		if maskURLNoise(mockPath, noiseRes) == maskURLNoise(reqPath, noiseRes) {
+		maskedMock := maskURLNoise(mockPath, noiseRes)
+		if maskedMock == maskURLNoise(reqPath, noiseRes) {
+			return true
+		}
+		if hasRedPath && maskedMock == maskURLNoise(redPath, noiseRes) {
 			return true
 		}
 	}
@@ -1953,7 +1961,7 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		noiseRes      []*regexp.Regexp
 		noiseCompiled bool
 	)
-	redactionHook := loadQueryParamRedaction()
+	redactor := loadQueryRedactor(reqQuery)
 	for key, recorded := range mockParams {
 		if shouldIgnore(key) {
 			continue
@@ -1966,8 +1974,8 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		// Single-value redaction fast path before splitting on ", ": a single
 		// recorded value may itself contain ", " (for example, a JSON document
 		// carried in a query parameter).
-		if len(liveVals) == 1 && redactionHook != nil {
-			if red, ok := redactionHook(key, liveVals[0]); ok && red == recorded {
+		if len(liveVals) == 1 && redactor.active() {
+			if red, ok := redactor.redact(key, liveVals[0]); ok && red == recorded {
 				continue
 			}
 		}
@@ -1988,7 +1996,7 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		if slices.Equal(rv, av) {
 			continue
 		}
-		if redactionHook != nil && queryMembersMatchWithRedaction(key, recVals, liveVals, noiseRes, redactionHook) {
+		if redactor.active() && queryMembersMatchWithRedaction(key, recVals, liveVals, noiseRes, redactor) {
 			continue
 		}
 		for i := range rv {

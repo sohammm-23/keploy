@@ -88,6 +88,9 @@ func (h *HTTP) keyedExactBody(ctx context.Context, input *req, mockDb integratio
 	if provenswitch.On() || len(urlNoise) > 0 || integrations.ExactServing(mockDb) {
 		return hit, nil
 	}
+	if _, ok := redactedLivePath(input.url.Path); ok {
+		return hit, nil
+	}
 	if _, exact := integrations.SequenceViewOf(mockDb); exact {
 		return hit, nil
 	}
