@@ -2238,6 +2238,7 @@ func (s *seriesIndex) once(name string) bool {
 }
 
 var _ integrations.OnceChains = (*MockManager)(nil)
+var _ integrations.DeclaredBackgroundSeries = (*MockManager)(nil)
 
 // OnceLink implements integrations.OnceChains: where the recording named
 // name stands in its once series (SetPoolOnce, SetPoolSeries), in
@@ -2245,6 +2246,28 @@ var _ integrations.OnceChains = (*MockManager)(nil)
 // then the covered call's. false for a recording of no once series.
 func (m *MockManager) OnceLink(name string) (integrations.OnceLink, bool) {
 	return m.exact.poolSeries.Load().link(name)
+}
+
+// InRepeatableBackgroundSeries implements integrations.DeclaredBackgroundSeries:
+// true only when name belongs to a declared series (SetPoolSeries) that is
+// repeatable (not marked once via SetPoolOnce) and not trailing a test
+// (SetPoolTrails).
+func (m *MockManager) InRepeatableBackgroundSeries(name string) bool {
+	if name == "" {
+		return false
+	}
+	idx := m.exact.poolSeries.Load()
+	if idx == nil {
+		return false
+	}
+	mem, ok := idx.of[name]
+	if !ok || mem.once {
+		return false
+	}
+	if trails := m.exact.poolTrails.Load(); trails != nil && (*trails)[name] != "" {
+		return false
+	}
+	return true
 }
 
 // link is OnceLink of s.
