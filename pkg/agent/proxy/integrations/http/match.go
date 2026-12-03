@@ -1953,13 +1953,23 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		noiseRes      []*regexp.Regexp
 		noiseCompiled bool
 	)
+	redactionHook := loadQueryParamRedaction()
 	for key, recorded := range mockParams {
 		if shouldIgnore(key) {
 			continue
 		}
-		actual := strings.Join(reqQuery[key], ", ")
+		liveVals := reqQuery[key]
+		actual := strings.Join(liveVals, ", ")
 		if recorded == actual {
 			continue // exact match — covers every single-value param
+		}
+		// Single-value redaction fast path before splitting on ", ": a single
+		// recorded value may itself contain ", " (for example, a JSON document
+		// carried in a query parameter).
+		if len(liveVals) == 1 && redactionHook != nil {
+			if red, ok := redactionHook(key, liveVals[0]); ok && red == recorded {
+				continue
+			}
 		}
 		// Something drifted on this key: compile the noise patterns now (once
 		// per call, memoized process-wide) rather than on every candidate mock.
@@ -1971,11 +1981,16 @@ func (h *HTTP) QueryParamsMatch(mockParams map[string]string, reqQuery url.Value
 		// sort before comparing (mirrors CompareMultiValueHeaders). A reorder
 		// of the same values matches; a real difference still fails.
 		recVals := strings.Split(recorded, ", ")
-		liveVals := reqQuery[key]
 		if len(recVals) != len(liveVals) {
 			return false
 		}
 		rv, av := maskAndSort(recVals, noiseRes), maskAndSort(liveVals, noiseRes)
+		if slices.Equal(rv, av) {
+			continue
+		}
+		if redactionHook != nil && queryMembersMatchWithRedaction(key, recVals, liveVals, noiseRes, redactionHook) {
+			continue
+		}
 		for i := range rv {
 			if rv[i] == av[i] {
 				continue

@@ -1299,6 +1299,7 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 		names[name] = true
 	}
 	var out []strictField
+	redactionHook := loadQueryParamRedaction()
 	for _, name := range sortedNames(names) {
 		if strings.HasPrefix(strings.ToLower(name), "keploy") {
 			continue
@@ -1321,6 +1322,9 @@ func (k strictKnown) queryDiffs(rec, live url.Values) []strictField {
 			continue
 		}
 		if sameMembers(maskValues(rv, k.n.url), maskValues(lv, k.n.url)) {
+			continue
+		}
+		if redactionHook != nil && len(rv) == len(lv) && queryMembersMatchWithRedaction(name, rv, lv, k.n.url, redactionHook) {
 			continue
 		}
 		if len(rv) == 1 && len(lv) == 1 && k.learnedAt("url.query."+name, "") {
